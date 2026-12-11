@@ -1,6 +1,6 @@
 import Foundation
 
-/// 配对凭据存储协议（iOS 版用 Keychain 实现，见 ios/BFGCalibration）。
+/// 配对凭据存储协议（iOS 版用 Keychain 实现，见 ios/NinebotBFG）。
 /// Android 版只存进程内存，冷启动失效；iOS 版跨启动有效。
 public protocol PairingCredentialStore {
     /// 读取指定设备身份的 32 字节密码。不存在返回 nil。
