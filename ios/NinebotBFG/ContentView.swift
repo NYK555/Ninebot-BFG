@@ -306,7 +306,7 @@ struct ContentView: View {
             return
         }
 
-        let capacityText = useManualCapacity ? manualCapacityText : "\(selectedCapacity, specifier: "%.1f")"
+        let capacityText = useManualCapacity ? manualCapacityText : String(format: "%.1f", selectedCapacity)
         let ok = await confirmDialog(
             title: "确认写入",
             message: "电压 \(selectedVoltage)V，容量 \(capacityText)Ah\nProfile = 0x\(String(profile, radix: 16))\n\n写入有风险，确认车型与电池配置正确？")
