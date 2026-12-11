@@ -62,7 +62,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("九锂斩")
+            .navigationTitle("NinebotBFG")
         }
     }
 
