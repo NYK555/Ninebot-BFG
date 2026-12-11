@@ -1,0 +1,35 @@
+name: BFGCalibration
+options:
+  bundleIdPrefix: com.bfgtools
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  xcodeVersion: "15.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: false
+
+targets:
+  BFGCalibration:
+    type: application
+    platform: iOS
+    sources:
+      - path: BFGCalibration
+    settings:
+      base:
+        INFOPLIST_FILE: BFGCalibration/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.bfgtools.calibration.ios
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGNING_ALLOWED: NO
+    dependencies:
+      - package: NinebotBFG
+        product: BFGCore
+
+packages:
+  NinebotBFG:
+    path: ../
