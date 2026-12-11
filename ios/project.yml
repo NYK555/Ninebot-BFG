@@ -29,6 +29,8 @@ targets:
     dependencies:
       - package: NinebotBFG
         product: BFGCore
+      - package: NinebotBFG
+        product: BFGSimulator
 
 packages:
   NinebotBFG:
