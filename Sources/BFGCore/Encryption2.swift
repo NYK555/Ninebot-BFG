@@ -32,8 +32,8 @@ public final class Encryption2 {
 
     /// 从两段字节派生 16 字节密钥：pad16(a) ‖ pad16(b) 的 SHA-1 取前 16 字节。
     public static func deriveKey(_ a: [UInt8], _ b: [UInt8]) -> [UInt8] {
-        let p1 = pad16(a)
-        let p2 = pad16(b)
+        let p1 = Encryption2.pad16(a)
+        let p2 = Encryption2.pad16(b)
         let digest = SHA1.digest(p1 + p2)
         return Array(digest.prefix(16))
     }
@@ -154,14 +154,14 @@ public final class Encryption2 {
         var aad = [UInt8](repeating: 0, count: 16)
         let headerLen = min(3, plain.count)
         for i in 0..<headerLen { aad[i] = plain[i] }
-        x = AES128.encryptBlock(xor16(x, aad), key: sessionKey!)
+        x = AES128.encryptBlock(Encryption2.xor16(x, aad), key: sessionKey!)
 
         var offset = 0
         while offset < body.count {
             var block = [UInt8](repeating: 0, count: 16)
             let n = min(16, body.count - offset)
             for i in 0..<n { block[i] = body[offset + i] }
-            x = AES128.encryptBlock(xor16(x, block), key: sessionKey!)
+            x = AES128.encryptBlock(Encryption2.xor16(x, block), key: sessionKey!)
             offset += 16
         }
         var tag = Array(x.prefix(4))
