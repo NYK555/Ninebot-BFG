@@ -1,18 +1,16 @@
 import SwiftUI
 import BFGCore
-import BFGSimulator
 
 /// 主界面：扫描连接 → 配对 → 读取 → 写入。
 ///
-/// 这是 iOS 应用层的入口。真机 BLE 行为需要真车验证；
-/// 不接真车时可用「模拟器模式」跑通整个 UI 流程。
+/// 真机通过 CoreBluetooth 连接车辆。真车 BLE 行为需真车验证。
 struct ContentView: View {
     @State private var status = "就绪"
     @State private var sn = ""
     @State private var result: Readout?
     @State private var error: String?
-    @State private var useSimulator = true
     @State private var busy = false
+    @State private var client: BFGClient?
 
     struct Readout {
         var profile: Int
@@ -25,9 +23,8 @@ struct ContentView: View {
         NavigationView {
             Form {
                 Section("连接") {
-                    Toggle("模拟器模式（无需真车）", isOn: $useSimulator)
                     Button(action: { Task { await connect() } }) {
-                        Text("扫描并连接")
+                        Text(sn.isEmpty ? "扫描并连接" : "重新连接")
                     }
                     .disabled(busy)
                     if !sn.isEmpty {
@@ -69,37 +66,23 @@ struct ContentView: View {
         }
     }
 
-    private func makeStack() -> (BFGClient, LoopbackTransport?, BleTransport?) {
-        if useSimulator {
-            let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
-            let transport = LoopbackTransport(simulator: sim)
-            let client = BFGClient(transport: transport, credentials: KeychainCredentialStore())
-            return (client, transport, nil)
-        } else {
-            let transport = BleTransport()
-            let client = BFGClient(transport: transport, credentials: KeychainCredentialStore())
-            return (client, nil, transport)
-        }
-    }
-
+    /// 真机：扫描 → 连接 → 配对。凭据存钥匙串，跨启动免按键。
     private func connect() async {
         busy = true
         error = nil
         status = "扫描中…"
         defer { busy = false }
 
-        // 模拟器模式直接配对；真机模式需先扫描连接
         do {
-            if useSimulator {
-                let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
-                let transport = LoopbackTransport(simulator: sim)
-                let creds = KeychainCredentialStore()
-                let client = BFGClient(transport: transport, credentials: creds)
-                sn = try await client.pair(deviceName: sim.name)
-                status = "已配对"
-            } else {
-                status = "真机模式需要 CoreBluetooth 扫描，见 BleTransport.scanAndConnect()"
-            }
+            let transport = BleTransport()
+            let creds = KeychainCredentialStore()
+            let c = BFGClient(transport: transport, credentials: creds)
+            // scanAndConnect 返回 14 位 SN，随后配对
+            let discovered = try await transport.scanAndConnect()
+            let paired = try await c.pair(deviceName: discovered)
+            sn = paired
+            client = c
+            status = "已配对"
         } catch {
             self.error = "\(error)"
             status = "连接失败"
@@ -113,11 +96,11 @@ struct ContentView: View {
         defer { busy = false }
 
         do {
-            let sim = BFGVehicleSimulator(name: sn, serial: sn)
-            let transport = LoopbackTransport(simulator: sim)
-            let client = BFGClient(transport: transport, credentials: KeychainCredentialStore())
-            try await client.resumeSession(deviceKey: sn)
-            let r = try await client.execute(operation: .readOnly, deviceKey: sn)
+            guard let c = client else {
+                throw BFGError.sessionNotEstablished
+            }
+            try await c.resumeSession(deviceKey: sn)
+            let r = try await c.execute(operation: .readOnly, deviceKey: sn)
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
             status = "读取完成"
         } catch {
@@ -133,11 +116,11 @@ struct ContentView: View {
         defer { busy = false }
 
         do {
-            let sim = BFGVehicleSimulator(name: sn, serial: sn)
-            let transport = LoopbackTransport(simulator: sim)
-            let client = BFGClient(transport: transport, credentials: KeychainCredentialStore())
-            try await client.resumeSession(deviceKey: sn)
-            _ = try await client.execute(operation: .writeProfile(profile), deviceKey: sn)
+            guard let c = client else {
+                throw BFGError.sessionNotEstablished
+            }
+            try await c.resumeSession(deviceKey: sn)
+            _ = try await c.execute(operation: .writeProfile(profile), deviceKey: sn)
             status = "写入完成，正在验证…"
         } catch {
             self.error = "\(error)"
