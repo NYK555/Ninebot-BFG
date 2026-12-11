@@ -47,6 +47,7 @@ jobs:
       - name: Build (unsigned, simulator)
         working-directory: ios
         run: |
+          set -o pipefail
           xcodebuild build \
             -project NinebotBFG.xcodeproj \
             -scheme NinebotBFG \
@@ -64,6 +65,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         working-directory: ios
         run: |
+          set -o pipefail
           xcodebuild build \
             -project NinebotBFG.xcodeproj \
             -scheme NinebotBFG \
