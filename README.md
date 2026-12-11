@@ -1,85 +1,35 @@
 # Ninebot-BFG（iOS）
 
-九号车辆 BFG 计量模块电量校准工具的 **iOS / Swift** 实现。第三方，与九号官方无关。
-
-原工程是 Android 的 `SourceCode-v5.0.35`。本仓库把它移植到 Swift，作为可独立构建的 iOS App。
+九号车辆 BFG 计量模块电量校准工具的 **iOS** 版本。第三方工具，与九号官方无关。
 
 ---
 
-## 来源溯源
+## 这是什么
 
-```
-极光枫叶good（原始作者）
-  └─ sunce66666666/Ninebot-BFG-Calibration（研究项目，最早在 GitHub）
-        └─ commit 3fe767e1  ← v5.0.35 Android 源码快照
-              ├─ deepplayer/BFGCalibration（Android 源码归档，1192 文件）
-              ├─ Corpse-zhao/BFGCalibration（Android 源码 + CI 编 APK）
-              └─ QL2007na-hue/BFGCalibration（另一份 iOS 移植）
-                    ↓ 本仓库基于同一份 Android 源码独立移植
-              NYK555/Ninebot-BFG（本仓库）
-```
+一个装在 iPhone 上的 App，通过蓝牙连接九号车辆的 BFG 计量模块，读取电量参数、校准电量显示。
 
-核心协议逻辑取自 `deepplayer/BFGCalibration` 的
-`app/src/main/java/com/bfgtools/calibration/core/`，逐文件移植到 Swift。
+- 不需要越狱
+- 不需要 root
+- 配对一次，凭据存在系统钥匙串里，下次打开直接用
 
 ---
 
-## 这个移植做了什么
+## 安装
 
-按代码量计，原工程约 **60% 无法移植**——BlackBox 应用虚拟化、root 直读九号数据库、
-跨 App 读私有数据库，这些在 iOS 上不是「难」，是平台层面不存在实现路径。
+### 方式一：下载现成的安装包
 
-**但核心价值 100% 保留**：BLE 配对、加密协议、寄存器读写、写入风控。
+1. 到仓库的 **Releases** 页面，下载最新的 `BFGCalibration-unsigned.ipa`
+2. 用下面任意一种工具自签安装：
+   - **AltStore**：电脑装 AltServer，iPhone 和电脑连同一 WiFi，通过 AltStore 安装
+   - **Sideloadly**：电脑装 Sideloadly，iPhone 连数据线，拖入 ipa 安装
+   - **Xcode**：电脑装 Xcode，用数据线连接，打开项目直接运行到真机
+3. 安装后到 **设置 → 通用 → VPN 与设备管理**，信任你自己的开发者证书
 
-关键事实是**配对流程本身是自足的**（现场生成密钥 + 车端按键确认），
-九号数据库只是「跳过按键」的捷径。所以凭据获取那一半直接砍掉，
-改用系统钥匙串保存本 App 自己协商的密钥——反而比 Android 版更好
-（Android 版密钥仅存内存，冷启动即失效）。
+> 未签名 ipa 无法直接安装，必须自签。免费 Apple ID 签名的 App 每 7 天要重新签一次。
 
-| | Android | iOS |
-|---|---|---|
-| 凭据来源 | 读九号 App 数据库（root / 虚拟容器） | 本 App 自行配对协商 |
-| 凭据存储 | 仅进程内存，冷启动失效 | 系统钥匙串，跨启动有效 |
-| 需要 root | 是（或虚拟化容器） | 否 |
-| 设备身份 | MAC 地址 | 14 位 SN（CoreBluetooth 不暴露 MAC） |
+### 方式二：自己编译
 
----
-
-## 目录
-
-```
-Sources/BFGCore/         可移植核心（加密 / 协议 / 策略 / 编排）
-Sources/BFGSimulator/    车辆端模拟器 + 环回传输（无需真车即可测试）
-Sources/bfgdemo/         命令行演示（Linux/macOS 可跑）
-Tests/BFGCoreTests/      标准向量 + 字节级 + 端到端测试
-ios/BFGCalibration/      iOS 应用层（CoreBluetooth / Keychain / SwiftUI）
-ios/project.yml          XcodeGen 工程定义
-.github/workflows/       CI：Linux 跑测试 + macOS 编译 + 自动 Release
-```
-
----
-
-## 快速开始
-
-### 跑核心测试（Linux / macOS）
-
-```bash
-# 需要 Swift 6.0 工具链
-swift test
-```
-
-加密用 NIST FIPS-197 / SP 800-38A 向量验证，SHA-1 用 RFC 3174 向量验证，
-协议层用字节级断言与 Android 原版逐字段比对。
-
-### 跑命令行演示（无需真车）
-
-```bash
-swift run bfgdemo
-```
-
-会用环回传输跑一遍完整的 **配对 → 读取 → 写入** 流程，验证加密链路和状态机。
-
-### 构建 iOS App（需要 macOS）
+需要一台 Mac。
 
 ```bash
 brew install xcodegen
@@ -88,44 +38,79 @@ xcodegen generate --spec project.yml
 open BFGCalibration.xcodeproj
 ```
 
-或直接推到 GitHub，让 `.github/workflows/ios.yml` 在 macOS runner 上编译，
-打 `v*` tag 自动产出未签名 `.ipa` 挂到 Releases。
-
-### 自签安装
-
-下载 Releases 里的 `BFGCalibration-unsigned.ipa`，用
-[AltStore](https://altstore.io/) / [Sideloadly](https://sideloadly.io/) / Xcode 自签安装。
+在 Xcode 里选自己的开发者团队，连上 iPhone，点运行。
 
 ---
 
-## 验证状态
+## 使用步骤
 
-| 层 | 状态 |
-|---|---|
-| 加密（AES-128 / SHA-1） | ✅ NIST / RFC 标准向量验证 |
-| 协议帧格式 | ✅ 字节级断言，与 Android 逐字段比对 |
-| 策略层（Profile 表 / 容量解析 / 写入风控） | ✅ 与 Android 原版逐项比对 |
-| 端到端流程（配对 → 读 → 写） | ✅ 模拟器覆盖，加密链路真正跑通 |
-| iOS 应用层 | ⚠️ 由 CI 的 macOS runner 编译验证；行为需真机 |
-| 真机 BLE 通信 | ❌ **未验证，需真车 + 真机** |
+### 1. 连接车辆
 
-### 已知移植差异（CoreBluetooth 硬限制）
+- 打开 App，靠近车辆，确保车辆通电（不用启动）
+- iPhone 蓝牙打开
+- 点「扫描并连接」，App 会自动找到车辆并配对
+- 车端可能需要按键确认，按提示操作
 
-1. **拿不到 MAC 地址** → 改用 14 位 SN 作为设备身份主键。SN 广播在 BLE 设备名里，公开可得。
-2. **没有 `requestMtu`** → 用 `maximumWriteValueLength(for:)` 取实际上限后分片写入。
-3. **拿不到原始广播字节** → 改为匹配广播名（正则 `^[A-Za-z0-9]{14}$`）。
+配对成功后会显示车辆的 SN（14 位编号）。
+
+### 2. 读取电量参数
+
+点「读取电量参数」，会显示当前：
+
+- Profile（电量档位编码）
+- SOC（电量百分比）
+- 容量（mAh）
+- 电压（48V / 60V / 72V）
+- 仪表、计量、中控的固件版本
+
+先记下这些**原始值**，万一要恢复用得上。
+
+### 3. 写入参数
+
+点写入按钮，App 会要求二次确认（仪表盘写入等 30 秒，计量模块等 3 秒）。确认后才真正写入。
+
+写入后 App 会自动回读验证，确认车辆已经生效。
 
 ---
 
-## 安全与风险
+## 注意事项（务必看完）
 
-- 本 App 不碰任何其他 App 的数据（Android 版靠 root 读九号数据库，iOS 版不需要）。
-- 新配对会覆盖车端**单一**的 BLE 密码槽，因此九号官方 App 可能需要重新配对。
-- 仪表盘配置写入存在已知损坏案例：可能导致计量模块损坏、车辆无法启动或显示异常。
-  备份原参数不保证可以恢复。**写入前 App 会要求二次确认**（30s 仪表盘 / 3s 计量模块）。
-- `N` 开头的序列号只读，App 会拒绝写入。
-- App Store 上架几乎不可能过审，自签 / TestFlight 内部测试是现实路径。
+### 写入有风险
 
-## 许可证
+仪表盘配置写入存在**已知的损坏案例**：可能导致计量模块损坏、车辆无法启动、电量显示异常。**备份原参数不保证能恢复。**
 
-Apache License 2.0，见 [`LICENSE`](LICENSE)。
+- 写入前一定先读取并记下原始参数
+- 只在确认车型、固件版本、电池配置都正确后再操作
+- 不确定就不要写
+
+### N 开头的序列号只读
+
+车辆 SN 以 `N` 开头的，App 会**拒绝写入**，只能读取。这是保护机制，不要试图绕过。
+
+### 会挤掉九号官方 App 的配对
+
+车端的 BLE 密码槽只有一个。用本 App 配对后，**九号官方 App 可能需要重新配对**才能连上。
+
+### 不是诊断工具
+
+本工具只是修改电量参数，**不是维修或安全诊断工具**。电量、电池容量的计算是硬件层面的事，软件只能读取和改写显示参数，不能真的修复电池。
+
+### 真机行为未经完整验证
+
+加密协议、读写流程已通过测试验证，但**真车蓝牙通信需要真车 + 真机才能确认**。首次使用建议先只读取、不写入，确认能正常读到参数再说。
+
+---
+
+## 常见问题
+
+**扫描不到车辆？**
+确保车辆通电、iPhone 蓝牙已开、App 有蓝牙权限（设置 → 隐私 → 蓝牙）。车辆被别的 App 占用时也扫不到，先关掉九号官方 App。
+
+**连接后卡在配对？**
+车端按键确认要够快。取消后重新扫描再试。
+
+**写入后电量没变？**
+部分车型更新有延迟，App 会自动多读几次。如果还是没变，重启车辆再读。
+
+**7 天后 App 打不开了？**
+免费证书签名的 App 有效期 7 天，重新用 AltStore / Sideloadly 签一次即可。
