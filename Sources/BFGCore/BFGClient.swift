@@ -169,9 +169,10 @@ public final class BFGClient {
         switch operation {
         case .readOnly:
             break
-        case .writeProfile(let target):
+        case .writeProfile(let targetByte):
+            let target = Int(targetByte)
             try guardWritable(result: result, sn: sn)
-            try await writeRegister(dst: NinebotFrame.Port.bfg, index: 0x00, value: target)
+            try await writeRegister(dst: NinebotFrame.Port.bfg, index: 0x00, value: targetByte)
             result.writeCommandSent = true
             diag.log("写入 Profile = 0x\(String(target, radix: 16)) 命令已发送，开始回读核验")
             // 写入后回读核验：最多 3 次，profile 匹配即通过。
@@ -185,7 +186,7 @@ public final class BFGClient {
                     actualDisRaw: -1, expectedDisRaw: -1)
                 // 余量寄存器 0x44 写入后需重新读取：SOC>0 但余量 0 说明车端容量还没刷新。
                 let remaining = try? await readRegister(dst: NinebotFrame.Port.bfg, index: 0x44, dataLen: 2)
-                result.remainingMah = remaining ?? result.remainingMah
+                if let remaining = remaining { result.remainingMah = remaining }
                 let pending = PostWriteCheckPolicy.capacityPending(soc: result.soc, remainingCapacityRaw: remaining ?? -1)
                 diag.log("核验第 \(reads) 次：actual Profile=0x\(String(actual, radix: 16))，匹配=\(match)，容量待刷新=\(pending)")
                 if match && !pending {
