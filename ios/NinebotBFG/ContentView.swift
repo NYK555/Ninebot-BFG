@@ -20,6 +20,12 @@ struct ContentView: View {
     @State private var manualCapacityText = ""
     @State private var useManualCapacity = false
 
+    // 设备列表
+    @State private var scanning = false
+    @State private var deviceList: [DiscoveredDevice] = []
+    @State private var showDevicePicker = false
+    @State private var pendingTransport: BleTransport?
+
     struct Readout {
         var profile: Int
         var soc: Int
@@ -37,10 +43,16 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 Form {
                     Section("连接") {
-                        Button(action: { Task { await connect() } }) {
-                            Text(sn.isEmpty ? "扫描并连接" : "重新连接")
+                        Button(action: { Task { await startScan() } }) {
+                            Text(sn.isEmpty ? "扫描车辆" : "重新扫描")
                         }
-                        .disabled(busy)
+                        .disabled(busy || scanning)
+                        if scanning {
+                            HStack {
+                                ProgressView()
+                                Text("扫描中…")
+                            }
+                        }
                         if !sn.isEmpty {
                             Text("已连接：\(sn)")
                         }
@@ -77,6 +89,7 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showFullLog) { fullLogSheet }
+            .sheet(isPresented: $showDevicePicker) { devicePickerSheet }
         }
     }
 
@@ -203,6 +216,43 @@ struct ContentView: View {
         }
     }
 
+    /// 设备列表弹窗：展示扫描到的 BLE 设备，用户手动点选目标车。
+    private var devicePickerSheet: some View {
+        NavigationView {
+            List {
+                ForEach(deviceList) { device in
+                    Button(action: { Task { await selectDevice(device) } }) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(device.displayName)
+                                    .font(.body)
+                                Text(device.isLikelyVehicle ? "可能是一号车" : "其他设备")
+                                    .font(.caption)
+                                    .foregroundColor(device.isLikelyVehicle ? .teal : .secondary)
+                            }
+                            Spacer()
+                            Text("RSSI \(device.rssi)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .disabled(busy)
+                }
+                if deviceList.isEmpty {
+                    Text("未扫描到设备，请靠近车辆后重试")
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("选择车辆")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { showDevicePicker = false }
+                }
+            }
+        }
+    }
+
     private func color(for level: AppLogger.LogLine.Level) -> Color {
         switch level {
         case .info: return .secondary
@@ -216,19 +266,45 @@ struct ContentView: View {
         BFGClient(transport: transport, credentials: KeychainCredentialStore(), diag: diag)
     }
 
-    /// 真机：扫描 → 连接 → 配对。凭据存钥匙串，跨启动免按键。
-    private func connect() async {
+    /// 第一步：扫描附近 BLE 设备，弹出列表供用户手动选择目标车。
+    private func startScan() async {
         busy = true
+        scanning = true
         status = "扫描中…"
-        logger.action("开始扫描车辆")
+        deviceList = []
+        logger.action("开始扫描附近 BLE 设备")
+        defer { busy = false; scanning = false }
+
+        let transport = BleTransport()
+        pendingTransport = transport
+        do {
+            let list = try await transport.scanForDevices(timeout: 8)
+            deviceList = list
+            logger.action("扫描完成，发现 \(list.count) 台设备")
+            status = "请从列表选择车辆"
+            showDevicePicker = true
+        } catch {
+            status = "扫描失败"
+            logger.error("扫描失败：\(error)")
+        }
+    }
+
+    /// 第二步：用户选中一台设备，连接 → 配对。
+    private func selectDevice(_ device: DiscoveredDevice) async {
+        showDevicePicker = false
+        guard let transport = pendingTransport else {
+            logger.error("传输层已失效，请重新扫描")
+            return
+        }
+        busy = true
+        status = "连接中…"
+        logger.action("选择设备 \(device.displayName)，开始连接")
         defer { busy = false }
 
         do {
-            let transport = BleTransport()
+            let name = try await transport.connectToDevice(id: device.id)
             let c = makeClient(transport: transport)
-            let discovered = try await transport.scanAndConnect()
-            logger.action("发现车辆 SN=\(discovered)，开始配对")
-            let paired = try await c.pair(deviceName: discovered)
+            let paired = try await c.pair(deviceName: name)
             sn = paired
             client = c
             status = "已配对"
