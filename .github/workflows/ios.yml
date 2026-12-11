@@ -13,6 +13,8 @@ jobs:
     name: Core tests (Linux)
     runs-on: ubuntu-latest
     container: swift:6.0
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Run core tests
@@ -26,6 +28,8 @@ jobs:
     name: iOS build (macOS)
     runs-on: macos-15
     needs: core-tests
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
