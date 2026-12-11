@@ -1,4 +1,4 @@
-name: BFGCalibration
+name: NinebotBFG
 options:
   bundleIdPrefix: com.bfgtools
   deploymentTarget:
@@ -14,14 +14,14 @@ settings:
     GENERATE_INFOPLIST_FILE: false
 
 targets:
-  BFGCalibration:
+  NinebotBFG:
     type: application
     platform: iOS
     sources:
-      - path: BFGCalibration
+      - path: NinebotBFG
     settings:
       base:
-        INFOPLIST_FILE: BFGCalibration/Info.plist
+        INFOPLIST_FILE: NinebotBFG/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.bfgtools.calibration.ios
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
