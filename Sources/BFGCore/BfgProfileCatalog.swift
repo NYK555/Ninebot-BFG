@@ -29,4 +29,45 @@ public enum BfgProfileCatalog {
         default: return -1
         }
     }
+
+    /// 电压码（72→0 / 60→1 / 48→2）。无效返回 -1。
+    public static func voltageCode(_ voltage: Int) -> Int {
+        switch voltage {
+        case 72: return 0
+        case 60: return 1
+        case 48: return 2
+        default: return -1
+        }
+    }
+
+    /// 在给定电压下，列出所有可用的容量（mAh），去重升序。
+    public static func capacities(forVoltage voltage: Int) -> [Int] {
+        let code = voltageCode(voltage)
+        guard code >= 0 else { return [] }
+        var set = Set<Int>()
+        for index in 0..<coreByIndex.count {
+            let profile = (index << 4) | code
+            let core = expectedCore(profile)
+            if core > 0 { set.insert(core) }
+        }
+        return set.sorted()
+    }
+
+    /// 在给定电压下，按目标容量（mAh）反查容量 index。找不到返回 -1。
+    public static func index(forCapacity capacityMah: Int, voltage: Int) -> Int {
+        let code = voltageCode(voltage)
+        guard code >= 0 else { return -1 }
+        for index in 0..<coreByIndex.count {
+            let profile = (index << 4) | code
+            if expectedCore(profile) == capacityMah { return index }
+        }
+        return -1
+    }
+
+    /// 组装 profile 字节：(容量index << 4) | 电压code。
+    public static func profile(capacityIndex: Int, voltage: Int) -> Int {
+        let code = voltageCode(voltage)
+        guard code >= 0 else { return -1 }
+        return (capacityIndex << 4) | code
+    }
 }
