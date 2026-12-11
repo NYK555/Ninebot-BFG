@@ -5,6 +5,9 @@ import Foundation
 public final class DiagnosticRecorder {
     public static let maxLines = 20000
 
+    /// 全局日志钩子：每条记录都会调用它，便于把核心层日志转发到 AppLogger。
+    public static var onLog: ((String) -> Void)?
+
     private var lines: [String] = []
     private let lock = NSLock()
     private let formatter: DateFormatter
@@ -22,6 +25,7 @@ public final class DiagnosticRecorder {
         if lines.count > Self.maxLines {
             lines.removeFirst(lines.count - Self.maxLines)
         }
+        Self.onLog?(message)
     }
 
     public func snapshot() -> String {
