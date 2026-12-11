@@ -27,6 +27,10 @@ public final class BFGClient {
         public var scannedCapacity: Int = -1
         public var writeCommandSent = false
         public var writeAckSeen = false
+        /// 写入后回读核验相关（问题3：写入后必须再读一次确认生效）。
+        public var afterProfile: Int = -1
+        public var verified: Bool = false
+        public var verifyReads: Int = 0
         public var decision: CommunicationModeResolver.Decision?
         public var serial: String = ""
         public var writeBlockedReason: String?
@@ -169,8 +173,36 @@ public final class BFGClient {
             try guardWritable(result: result, sn: sn)
             try await writeRegister(dst: NinebotFrame.Port.bfg, index: 0x00, value: target)
             result.writeCommandSent = true
-            result.writeAckSeen = true
-            diag.log("写入 Profile = 0x\(String(target, radix: 16)) 完成")
+            diag.log("写入 Profile = 0x\(String(target, radix: 16)) 命令已发送，开始回读核验")
+            // 写入后回读核验：最多 3 次，profile 匹配即通过。
+            var reads = 0
+            while true {
+                reads += 1
+                let actual = try await readRegister(dst: NinebotFrame.Port.bfg, index: 0x00, dataLen: 1)
+                result.afterProfile = actual
+                let match = PostWriteCheckPolicy.targetMatches(
+                    actualProfile: actual, expectedProfile: target,
+                    actualDisRaw: -1, expectedDisRaw: -1)
+                // 余量寄存器 0x44 写入后需重新读取：SOC>0 但余量 0 说明车端容量还没刷新。
+                let remaining = try? await readRegister(dst: NinebotFrame.Port.bfg, index: 0x44, dataLen: 2)
+                result.remainingMah = remaining ?? result.remainingMah
+                let pending = PostWriteCheckPolicy.capacityPending(soc: result.soc, remainingCapacityRaw: remaining ?? -1)
+                diag.log("核验第 \(reads) 次：actual Profile=0x\(String(actual, radix: 16))，匹配=\(match)，容量待刷新=\(pending)")
+                if match && !pending {
+                    result.verified = true
+                    result.verifyReads = reads
+                    result.writeAckSeen = true
+                    diag.log("写入核验通过（\(reads) 次读取）")
+                    break
+                }
+                if !PostWriteCheckPolicy.shouldRetry(readsCompleted: reads, targetMatches: match, capacityPending: pending) {
+                    result.verified = false
+                    result.verifyReads = reads
+                    diag.log("写入核验未通过：目标未生效")
+                    throw BFGError.invalidFrame("写入后回读核验失败：车辆实际 Profile=0x\(String(actual, radix: 16))，期望 0x\(String(target, radix: 16))")
+                }
+                try await Task.sleep(nanoseconds: 800_000_000) // 等 0.8s 再读
+            }
         case .writeDisVoltage(let voltage):
             try guardWritable(result: result, sn: sn)
             guard DashboardWritePolicy.allows(dashboard: result.dashboardVersion,
@@ -183,8 +215,32 @@ public final class BFGClient {
             let targetRaw = try DisVoltageConfig.target(currentRaw: result.disConfigRaw, voltage: voltage)
             try await writeRegister(dst: NinebotFrame.Port.dashboard, index: 0x92, value: UInt8(targetRaw))
             result.writeCommandSent = true
-            result.writeAckSeen = true
-            diag.log("写入 DIS 0x92 = 0x\(String(targetRaw, radix: 16)) 完成")
+            diag.log("写入 DIS 0x92 = 0x\(String(targetRaw, radix: 16)) 命令已发送，开始回读核验")
+            var reads = 0
+            while true {
+                reads += 1
+                let actual = try await readRegister(dst: NinebotFrame.Port.dashboard, index: 0x92, dataLen: 1)
+                result.disConfigRaw = actual
+                result.nominalVoltage = DisVoltageConfig.nominalVoltage(actual)
+                let match = PostWriteCheckPolicy.targetMatches(
+                    actualProfile: -1, expectedProfile: -1,
+                    actualDisRaw: actual, expectedDisRaw: targetRaw)
+                diag.log("核验第 \(reads) 次：actual DIS=0x\(String(actual, radix: 16))，匹配=\(match)")
+                if match {
+                    result.verified = true
+                    result.verifyReads = reads
+                    result.writeAckSeen = true
+                    diag.log("写入核验通过（\(reads) 次读取）")
+                    break
+                }
+                if !PostWriteCheckPolicy.shouldRetry(readsCompleted: reads, targetMatches: match, capacityPending: false) {
+                    result.verified = false
+                    result.verifyReads = reads
+                    diag.log("写入核验未通过：目标未生效")
+                    throw BFGError.invalidFrame("写入后回读核验失败：车辆实际 DIS=0x\(String(actual, radix: 16))，期望 0x\(String(targetRaw, radix: 16))")
+                }
+                try await Task.sleep(nanoseconds: 800_000_000)
+            }
         }
 
         return result
