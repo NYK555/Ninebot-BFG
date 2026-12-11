@@ -42,14 +42,14 @@ jobs:
 
       - name: Resolve package dependencies
         working-directory: ios
-        run: xcodebuild -resolvePackageDependencies -project BFGCalibration.xcodeproj -scheme BFGCalibration
+        run: xcodebuild -resolvePackageDependencies -project NinebotBFG.xcodeproj -scheme NinebotBFG
 
       - name: Build (unsigned, simulator)
         working-directory: ios
         run: |
           xcodebuild build \
-            -project BFGCalibration.xcodeproj \
-            -scheme BFGCalibration \
+            -project NinebotBFG.xcodeproj \
+            -scheme NinebotBFG \
             -destination 'generic/platform=iOS Simulator' \
             -configuration Release \
             CODE_SIGNING_ALLOWED=NO \
@@ -65,8 +65,8 @@ jobs:
         working-directory: ios
         run: |
           xcodebuild build \
-            -project BFGCalibration.xcodeproj \
-            -scheme BFGCalibration \
+            -project NinebotBFG.xcodeproj \
+            -scheme NinebotBFG \
             -destination 'generic/platform=iOS' \
             -configuration Release \
             CODE_SIGNING_ALLOWED=NO \
@@ -79,8 +79,8 @@ jobs:
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          IPA="BFGCalibration-${VERSION}-unsigned.ipa"
-          APP="build/Build/Products/Release-iphoneos/BFGCalibration.app"
+          IPA="NinebotBFG-${VERSION}-unsigned.ipa"
+          APP="build/Build/Products/Release-iphoneos/NinebotBFG.app"
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qr "$IPA" Payload
@@ -91,14 +91,21 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
-          name: BFGCalibration-${{ steps.ver.outputs.version }}-unsigned
+          name: NinebotBFG-${{ steps.ver.outputs.version }}-unsigned
           path: ios/${{ env.IPA }}
 
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: NinebotBFG-${{ steps.ver.outputs.version }}
           files: ios/${{ env.IPA }}
           body: |
-            未签名 .ipa。下载后用自签工具（如 AltStore / Sideloadly / Xcode）安装。
-            真机 BLE 行为未验证，需真车 + 真机。
+            ### 首次发版 🎉
+
+            九号车辆 BFG 计量模块电量校准工具的 iOS 版本。
+
+            **安装**：下载下方未签名 ipa，用 AltStore / Sideloadly / Xcode 自签安装。
+            免费证书每 7 天需重新签名。
+
+            ⚠️ 真机 BLE 通信需真车 + 真机验证，首次使用建议先只读取、不写入。
