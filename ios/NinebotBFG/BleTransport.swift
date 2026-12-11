@@ -272,11 +272,11 @@ public final class BleTransport: NSObject, BFGTransport {
 
     /// 判断设备名是否像目标车（含九号字样或 14 位 SN）。
     private static func looksLikeVehicle(_ name: String?) -> Bool {
-        guard let n = name, !n.trim().isEmpty else { return false }
-        let v = n.trim()
-        if v.range(of: "九号", options: .caseInsensitive) != nil { return true }
-        if v.range(of: "ninebot", options: .caseInsensitive) != nil { return true }
-        if v.range(of: "(?i)^[A-Z0-9]{14}$", options: .regularExpression) != nil { return true }
+        guard let n = name, !n.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        let v = n.trimmingCharacters(in: .whitespaces)
+        if v.range(of: "九号", options: String.CompareOptions.caseInsensitive) != nil { return true }
+        if v.range(of: "ninebot", options: String.CompareOptions.caseInsensitive) != nil { return true }
+        if v.range(of: "^[A-Z0-9]{14}$", options: String.CompareOptions.regularExpression) != nil { return true }
         return false
     }
 }
@@ -296,12 +296,12 @@ extension BleTransport: CBCentralManagerDelegate {
             ?? ""
 
         // 跳过无名设备（无法展示、无法选择）
-        guard !name.trim().isEmpty else { return }
+        guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
 
         let id = peripheral.identifier.uuidString
         let device = DiscoveredDevice(
             id: id,
-            name: name.trim(),
+            name: name.trimmingCharacters(in: .whitespaces),
             rssi: RSSI.intValue,
             isLikelyVehicle: Self.looksLikeVehicle(name)
         )
