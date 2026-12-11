@@ -41,9 +41,14 @@ public final class BleTransport: NSObject, BFGTransport {
     private var connectedContinuation: CheckedContinuation<Void, Error>?
     private var serviceDiscoveredContinuation: CheckedContinuation<Void, Error>?
 
+    // 扫描状态：找到匹配车辆后回填
+    private var scanContinuation: CheckedContinuation<(CBPeripheral, String), Error>?
+    private var foundDevice: (peripheral: CBPeripheral, sn: String)?
+
     public override init() {
         super.init()
-        central = CBCentralManager(delegate: self, queue: nil)
+        // 用 .main queue，delegate 回调在主线程，便于和 SwiftUI 协程交互
+        central = CBCentralManager(delegate: self, queue: .main)
     }
 
     // MARK: - BFGTransport
@@ -90,11 +95,8 @@ public final class BleTransport: NSObject, BFGTransport {
         // 1. 等待蓝牙就绪
         try await waitForBluetoothReady()
 
-        // 2. 扫描
-        let discovered = await scanForVehicle()
-        guard let (peripheral, sn) = discovered else {
-            throw BFGError.invalidFrame("未找到广播名为 14 位 SN 的车辆")
-        }
+        // 2. 扫描，等待找到匹配的车辆
+        let (peripheral, sn) = try await scanForVehicle()
 
         // 3. 连接
         try await connect(peripheral)
@@ -107,7 +109,6 @@ public final class BleTransport: NSObject, BFGTransport {
 
     private func waitForBluetoothReady() async throws {
         if central.state == .poweredOn { return }
-        // 简化：轮询等待（真机上应该用 CBCentralManagerDelegate 的回调）
         for _ in 0..<50 {
             try await Task.sleep(nanoseconds: 100_000_000)
             if central.state == .poweredOn { return }
@@ -115,25 +116,44 @@ public final class BleTransport: NSObject, BFGTransport {
         throw BFGError.invalidFrame("蓝牙未就绪")
     }
 
-    private func scanForVehicle() async -> (CBPeripheral, String)? {
-        // 这里简化为同步扫描（真机上应该用 delegate 回调）
-        // 实际实现会在 centralManager(didDiscover:) 里过滤广播名
-        return nil  // TODO: 真机实现
+    /// 真正的扫描实现：启动 scanForPeripherals，匹配到 14 位 SN 后返回。
+    private func scanForVehicle() async throws -> (CBPeripheral, String) {
+        // 如果之前扫描已找到过设备，直接复用
+        if let found = foundDevice {
+            foundDevice = nil
+            return found
+        }
+
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(CBPeripheral, String), Error>) in
+            scanContinuation = cont
+            // 启动扫描，不过滤 service（车机广播名是 14 位 SN，广播里不一定带 Nordic service UUID）
+            central.scanForPeripherals(withServices: nil, options: nil)
+
+            // 超时 15 秒
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard let self = self else { return }
+                if let cont = self.scanContinuation {
+                    self.scanContinuation = nil
+                    self.central.stopScan()
+                    cont.resume(throwing: BFGError.invalidFrame("扫描超时：未找到广播名为 14 位 SN 的车辆"))
+                }
+            }
+        }
     }
 
     private func connect(_ peripheral: CBPeripheral) async throws {
         self.peripheral = peripheral
         peripheral.delegate = self
         central.connect(peripheral, options: nil)
-        // 等待连接完成（由 delegate 通知）
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             connectedContinuation = cont
-            // 超时 10 秒
-            Task {
-                try await Task.sleep(nanoseconds: 10_000_000_000)
-                if connectedContinuation != nil {
-                    connectedContinuation = nil
-                    cont.resume(throwing: BFGError.invalidFrame("连接超时"))
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard let self = self else { return }
+                if let c = self.connectedContinuation {
+                    self.connectedContinuation = nil
+                    c.resume(throwing: BFGError.invalidFrame("连接超时"))
                 }
             }
         }
@@ -143,11 +163,12 @@ public final class BleTransport: NSObject, BFGTransport {
         peripheral?.discoverServices([Self.serviceUuid])
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             serviceDiscoveredContinuation = cont
-            Task {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
-                if serviceDiscoveredContinuation != nil {
-                    serviceDiscoveredContinuation = nil
-                    cont.resume(throwing: BFGError.invalidFrame("发现服务超时"))
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self = self else { return }
+                if let c = self.serviceDiscoveredContinuation {
+                    self.serviceDiscoveredContinuation = nil
+                    c.resume(throwing: BFGError.invalidFrame("发现服务超时"))
                 }
             }
         }
@@ -175,11 +196,12 @@ public final class BleTransport: NSObject, BFGTransport {
         // 等待应答（由 didUpdateValueFor 收集）
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[UInt8]?, Error>) in
             pendingContinuation = cont
-            Task {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
-                if pendingContinuation != nil {
-                    pendingContinuation = nil
-                    cont.resume(returning: nil)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self = self else { return }
+                if let c = self.pendingContinuation {
+                    self.pendingContinuation = nil
+                    c.resume(returning: nil)
                 }
             }
         }
@@ -190,7 +212,6 @@ public final class BleTransport: NSObject, BFGTransport {
         pendingBuffer.append(contentsOf: bytes)
 
         // 判断帧是否完整（简化：假设一次通知就是完整帧）
-        // 真机上需要根据 Enc2 帧格式判断边界
         guard let continuation = pendingContinuation else { return }
         pendingContinuation = nil
         continuation.resume(returning: pendingBuffer)
@@ -208,16 +229,25 @@ public final class BleTransport: NSObject, BFGTransport {
 
 extension BleTransport: CBCentralManagerDelegate {
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        // 蓝牙状态变化
+        // 蓝牙状态变化（扫描前 waitForBluetoothReady 会轮询）
     }
 
+    /// 扫描到外设回调：匹配广播名为 14 位 SN 的车辆。
     public func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                                advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        // 过滤广播名（14 位 SN）
-        if let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String,
-           DeviceRecord.isFourteenCharSN(localName) {
-            central.stopScan()
-            // 保存找到的设备（真机上应该存到队列或回调）
+        // 优先用 LocalName，其次外设 name
+        let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+            ?? peripheral.name
+
+        guard let name = name, DeviceRecord.isFourteenCharSN(name) else { return }
+
+        // 找到匹配车辆，停止扫描并通知等待的协程
+        central.stopScan()
+        foundDevice = (peripheral, name)
+
+        if let cont = scanContinuation {
+            scanContinuation = nil
+            cont.resume(returning: (peripheral, name))
         }
     }
 
