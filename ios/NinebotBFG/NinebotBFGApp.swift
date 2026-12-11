@@ -1,4 +1,5 @@
 import SwiftUI
+import BFGCore
 
 @main
 struct NinebotBFGApp: App {
