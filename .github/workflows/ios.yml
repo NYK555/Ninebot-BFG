@@ -1,0 +1,91 @@
+name: iOS Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  core-tests:
+    name: Core tests (Linux)
+    runs-on: ubuntu-latest
+    container: swift:6.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run core tests
+        run: |
+          swift test 2>&1 | tee test-output.txt
+      - name: Summary
+        if: always()
+        run: tail -30 test-output.txt
+
+  ios-build:
+    name: iOS build (macOS)
+    runs-on: macos-14
+    needs: core-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate --spec project.yml
+
+      - name: Resolve package dependencies
+        working-directory: ios
+        run: xcodebuild -resolvePackageDependencies -project BFGCalibration.xcodeproj -scheme BFGCalibration
+
+      - name: Build (unsigned, simulator)
+        working-directory: ios
+        run: |
+          xcodebuild build \
+            -project BFGCalibration.xcodeproj \
+            -scheme BFGCalibration \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tail -40
+
+      - name: Build (unsigned, device .app)
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: ios
+        run: |
+          xcodebuild build \
+            -project BFGCalibration.xcodeproj \
+            -scheme BFGCalibration \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build \
+            2>&1 | tail -40
+
+      - name: Package unsigned .ipa
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: ios
+        run: |
+          APP="build/Build/Products/Release-iphoneos/BFGCalibration.app"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qr BFGCalibration-unsigned.ipa Payload
+          rm -rf Payload
+
+      - name: Upload unsigned .ipa
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: BFGCalibration-unsigned
+          path: ios/BFGCalibration-unsigned.ipa
+
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ios/BFGCalibration-unsigned.ipa
+          body: |
+            未签名 .ipa。下载后用自签工具（如 AltStore / Sideloadly / Xcode）安装。
+            真机 BLE 行为未验证，需真车 + 真机。
