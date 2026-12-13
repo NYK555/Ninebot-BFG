@@ -40,10 +40,11 @@ public enum NinebotFrame {
     public static let setPwdHeader: [UInt8] = Hex.decode("5AA5203E045C00")
 
     /// 构造读寄存器帧（SRC → DST，CMD 0x01，INDEX，长度 1 或 2 字节）。
+    ///
+    /// 原版固定为：`5A A5 01 SRC DST 01 INDEX DATALEN`
+    /// LEN 恒为 1（INDEX 之后只有 1 个 DATALEN 字节）。
     public static func readRequest(src: UInt8, dst: UInt8, index: UInt8, dataLen: Int) -> [UInt8] {
-        // LEN 字段：INDEX + DATA 的字节数 = 1 + dataLen
-        let len = UInt8(1 + dataLen)
-        return [0x5A, 0xA5, len, src, dst, Cmd.read, index, UInt8(dataLen)]
+        return [0x5A, 0xA5, 0x01, src, dst, Cmd.read, index, UInt8(dataLen)]
     }
 
     /// 构造写 Profile 帧（phone → BFG，CMD 0x02，INDEX 0x00，1 字节 profile）。
@@ -64,17 +65,22 @@ public enum NinebotFrame {
     }
 
     /// 判断是否是来自 src 的指定 INDEX 读回执（CMD 0x04）。
+    ///
+    /// 布局：`5A A5 LEN SRC DST 04 INDEX DATA...`，数据从 `[7]` 开始，无单独 dataLen 字节。
     public static func isReadAckFrom(_ p: [UInt8], src: UInt8, index: UInt8, dataLen: Int) -> Bool {
         guard isFrame(p, src: src, dst: Port.phone, cmd: 0x04) else { return false }
-        guard p.count >= 8, p[6] == index else { return false }
-        return Int(p[7]) == dataLen
+        guard p.count >= 7 + dataLen else { return false }
+        return p[6] == index
     }
 
-    /// 解析读回执数据段（INDEX 后的 dataLen 字节），按大端拼成 Int。
+    /// 解析读回执数据段，从 `[7]` 开始。**小端序**（对齐原版 `readLe16`）。
     public static func readAckPayload(_ p: [UInt8]) -> Int? {
-        guard p.count >= 10 else { return nil }
-        let hi = Int(p[8])
-        let lo = Int(p[9])
-        return (hi << 8) | lo
+        guard p.count >= 8 else { return nil }
+        let lo = Int(p[7])
+        if p.count >= 9 {
+            let hi = Int(p[8])
+            return lo | (hi << 8)
+        }
+        return lo
     }
 }
