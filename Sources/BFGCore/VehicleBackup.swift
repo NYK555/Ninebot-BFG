@@ -57,16 +57,19 @@ public struct VehicleBackup: Codable, Equatable {
 
     /// 这份备份是否可用于恢复。
     ///
-    /// 要求 Profile 和 DIS 配置都读到了真实值：
+    /// 判断标准是「能不能识别」，而不是「是不是常见值」：
     /// - Profile 必须能解析出合法电压码（0..2）
-    /// - DIS 0x92 必须是已观察过的值（0x51/0x52/0x53/0xC1/0xC2）
+    /// - DIS 0x92 必须能解析出合法电压档（低半字节 1/2/3）
     ///
     /// 只要有一项是 -1 或无法识别，就不允许「恢复」，否则会把车写成无效配置。
+    ///
+    /// 注意：这里**不要求** `DisVoltageConfig.isObserved`。该判断在原版里的语义是
+    /// 「写入时需要额外警告」，不是「禁止操作」。像 0x33 这类厂商配置值虽然不在
+    /// 已观察集合内，但电压档完全可识别，原样写回是安全的。
     public var isRestorable: Bool {
         guard profile >= 0, disConfigRaw >= 0 else { return false }
         guard BfgProfileCatalog.nominalVoltage(profile) > 0 else { return false }
         guard DisVoltageConfig.nominalVoltage(disConfigRaw) > 0 else { return false }
-        guard DisVoltageConfig.isObserved(disConfigRaw) else { return false }
         return true
     }
 
@@ -89,8 +92,18 @@ public struct VehicleBackup: Codable, Equatable {
         if DisVoltageConfig.nominalVoltage(disConfigRaw) <= 0 {
             return "备份里的仪表配置=0x\(String(disConfigRaw, radix: 16)) 无法识别电压档，不能用于恢复"
         }
+        return nil
+    }
+
+    /// 可恢复但需要提醒用户的风险点（不阻止操作）。
+    ///
+    /// `DisVoltageConfig.isObserved` 在原版里的语义是「写入时需要额外警告」，
+    /// 所以这里只产出提示，不参与能否恢复的判断。
+    public var restoreWarning: String? {
+        guard isRestorable else { return notRestorableReason }
         if !DisVoltageConfig.isObserved(disConfigRaw) {
-            return "备份里的仪表配置=0x\(String(disConfigRaw, radix: 16)) 不在已验证范围内，不能用于恢复"
+            return "仪表配置 0x\(String(disConfigRaw, radix: 16)) 不在常见取值范围内，"
+                + "但仍可识别为 \(disVoltage)V。恢复会原样写回该值。"
         }
         return nil
     }
