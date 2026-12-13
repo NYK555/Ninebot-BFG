@@ -123,6 +123,10 @@ struct ContentView: View {
                     Text(why)
                         .font(.footnote)
                         .foregroundColor(.orange)
+                } else if let warn = b.restoreWarning {
+                    Text(warn)
+                        .font(.footnote)
+                        .foregroundColor(.orange)
                 }
             } else {
                 Text("读取成功后会自动保存原车参数，写入前必须已有备份。")
