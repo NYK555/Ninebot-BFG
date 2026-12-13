@@ -83,4 +83,9 @@ public enum NinebotFrame {
         }
         return lo
     }
+
+    /// 十六进制字符串（日志用）。
+    public static func hex(_ bytes: [UInt8]) -> String {
+        bytes.map { String(format: "%02X", $0) }.joined()
+    }
 }
