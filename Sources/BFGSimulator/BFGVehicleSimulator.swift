@@ -15,6 +15,12 @@ public final class BFGVehicleSimulator {
     private var sendCounter = 1
     public let name: String
 
+    /// 车端每次连接随机生成的 16 字节 authParam（会话派生因子）。
+    private var authParam16: [UInt8] = [UInt8](repeating: 0, count: 16)
+    /// 车端已保存的 32 字节 BLE 密码（配对成功后写入）。
+    public var storedPassword32: [UInt8] = [UInt8](repeating: 0, count: 32)
+    public var hasStoredPassword = false
+
     // MARK: - 车辆寄存器
     public var profile: UInt8
     public var soc: UInt8
@@ -67,16 +73,21 @@ public final class BFGVehicleSimulator {
 
     private func handlePreComm() throws -> [UInt8] {
         log.append("车辆：收到 PRE_COMM")
+        // 每次连接生成新的 authParam（模拟真实车端）
+        authParam16 = Self.randomBytes(16)
         var response = [UInt8]()
         response.append(contentsOf: [0x5A, 0xA5])
-        response.append(0x10)  // LEN: status(1) + SN(14) + trailing(1)
+        // LEN = status(1) + authParam(16) + SN(14) + trailing(2)
+        response.append(0x21)
         response.append(NinebotFrame.Port.bleBoard)
         response.append(NinebotFrame.Port.phone)
         response.append(NinebotFrame.Cmd.preComm)
-        response.append(0x00)  // status
+        response.append(hasStoredPassword ? 0x01 : 0x00)  // status：已有密码?
+        response.append(contentsOf: authParam16)
         response.append(contentsOf: Array(serial.utf8.prefix(14)))
-        response.append(0x00)  // trailing
-        return response  // PRE_COMM 应答由车辆传输层用 initialKey 加密
+        response.append(0x00)
+        response.append(0x00)
+        return response
     }
 
     private func handleAuth(_ plain: [UInt8]) throws -> [UInt8] {
@@ -85,9 +96,9 @@ public final class BFGVehicleSimulator {
         let sn = String(bytes: snBytes, encoding: .ascii) ?? ""
         guard sn == serial else {
             log.append("车辆：AUTH SN 不匹配 \(sn) ≠ \(serial)")
-            throw BFGError.invalidFrame("AUTH SN 不匹配")
+            return [0x5A, 0xA5, 0x01, NinebotFrame.Port.bleBoard, NinebotFrame.Port.phone, NinebotFrame.Cmd.auth, 0x00]
         }
-        log.append("车辆：AUTH 成功，等待 SET_PWD")
+        log.append("车辆：AUTH 成功")
         sessionEstablished = true
         return [0x5A, 0xA5, 0x01, NinebotFrame.Port.bleBoard, NinebotFrame.Port.phone, NinebotFrame.Cmd.auth, 0x01]
     }
@@ -95,9 +106,23 @@ public final class BFGVehicleSimulator {
     private func handleSetPwd(_ plain: [UInt8]) throws -> [UInt8] {
         guard plain.count >= 39 else { throw BFGError.invalidFrame("SET_PWD 帧过短") }
         let pwd32 = Array(plain[7..<39])
-        try enc.establishSession(password16: Array(pwd32.prefix(16)), authParam16: Array(pwd32.suffix(16)))
+        // 车端保存新密码；用 authParam 派生会话
+        storedPassword32 = pwd32
+        hasStoredPassword = true
+        try enc.establishSession(password16: Array(pwd32.prefix(16)), authParam16: authParam16)
         log.append("车辆：SET_PWD 已接受，会话已建立")
         return [0x5A, 0xA5, 0x01, NinebotFrame.Port.bleBoard, NinebotFrame.Port.phone, NinebotFrame.Cmd.setPwd, 0x01]
+    }
+
+    private static func randomBytes(_ n: Int) -> [UInt8] {
+        var buf = [UInt8](repeating: 0, count: n)
+        #if canImport(Security)
+        let status = SecRandomCopyBytes(kSecRandomDefault, n, &buf)
+        precondition(status == errSecSuccess)
+        #else
+        for i in 0..<n { buf[i] = UInt8.random(in: 0...255) }
+        #endif
+        return buf
     }
 
     // MARK: - 会话内读写
@@ -145,17 +170,18 @@ public final class BFGVehicleSimulator {
 
         var response = [UInt8]()
         response.append(contentsOf: [0x5A, 0xA5])
-        response.append(UInt8(2 + dataLen + 1))
+        // LEN = INDEX(1) + DATA(dataLen)
+        response.append(UInt8(1 + dataLen))
         response.append(dst)
         response.append(NinebotFrame.Port.phone)
         response.append(0x04)  // 读回执
         response.append(index)
-        response.append(UInt8(dataLen))
+        // 数据从 INDEX 之后直接开始，小端序
         if dataLen == 1 {
             response.append(UInt8(payload & 0xFF))
         } else {
-            response.append(UInt8((payload >> 8) & 0xFF))
-            response.append(UInt8(payload & 0xFF))
+            response.append(UInt8(payload & 0xFF))       // 低字节在前
+            response.append(UInt8((payload >> 8) & 0xFF)) // 高字节在后
         }
         log.append("车辆：读 \(dst == NinebotFrame.Port.bfg ? "BFG" : "DIS") 0x\(String(index, radix: 16)) = 0x\(String(payload, radix: 16))")
         return response  // 应答由车辆传输层用 sessionKey 加密
