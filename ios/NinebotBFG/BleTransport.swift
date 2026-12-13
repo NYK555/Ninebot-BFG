@@ -76,6 +76,12 @@ public final class BleTransport: NSObject, BFGTransport {
         sessionReady = true
     }
 
+    public func establishNameSession(authParam16: [UInt8]) throws {
+        guard let enc = enc else { throw BFGError.sessionNotEstablished }
+        try enc.establishNameSession(authParam16: authParam16)
+        sessionReady = true
+    }
+
     public func sendPreComm(_ plain: [UInt8]) async throws -> [UInt8]? {
         guard let enc = enc else { throw BFGError.sessionNotEstablished }
         let encrypted = try enc.encryptPreComm(plain)
@@ -89,13 +95,17 @@ public final class BleTransport: NSObject, BFGTransport {
         return try await sendAndWait(plain)
     }
 
-    public func sendSession(_ plain: [UInt8]) async throws -> [UInt8]? {
+    public func sendSession(_ plain: [UInt8], timeoutSeconds: Double) async throws -> [UInt8]? {
         guard let enc = enc, sessionReady else { throw BFGError.sessionNotEstablished }
         let encrypted = try enc.encryptSn(plain, counter: nextCounter())
-        let reply = try await sendAndWait(encrypted)
+        let reply = try await sendAndWait(encrypted, timeoutSeconds: timeoutSeconds)
         guard let reply = reply else { return nil }
         let decoded = try enc.decryptSn(reply)
         guard decoded.macOk else { throw BFGError.invalidFrame("会话应答 MAC 校验失败") }
+        // 对端 counter 推进到本地计数器之后（对齐原版 nextCounter 逻辑）
+        if decoded.counter >= sendCounter {
+            sendCounter = (decoded.counter % 0xFFFF) + 1
+        }
         return decoded.plain
     }
 
@@ -223,7 +233,7 @@ public final class BleTransport: NSObject, BFGTransport {
 
     // MARK: - 发送与接收
 
-    private func sendAndWait(_ encrypted: [UInt8]) async throws -> [UInt8]? {
+    private func sendAndWait(_ encrypted: [UInt8], timeoutSeconds: Double = 5) async throws -> [UInt8]? {
         guard let tx = tx, let peripheral = peripheral else {
             throw BFGError.invalidFrame("未连接到车辆")
         }
@@ -243,7 +253,7 @@ public final class BleTransport: NSObject, BFGTransport {
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[UInt8]?, Error>) in
             pendingContinuation = cont
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                 guard let self = self else { return }
                 if let c = self.pendingContinuation {
                     self.pendingContinuation = nil
