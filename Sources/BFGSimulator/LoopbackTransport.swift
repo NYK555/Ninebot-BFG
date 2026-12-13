@@ -29,6 +29,12 @@ public final class LoopbackTransport: BFGTransport {
         sessionReady = true
     }
 
+    public func establishNameSession(authParam16: [UInt8]) throws {
+        guard let enc = enc else { throw BFGError.sessionNotEstablished }
+        try enc.establishNameSession(authParam16: authParam16)
+        sessionReady = true
+    }
+
     public func sendPreComm(_ plain: [UInt8]) async throws -> [UInt8]? {
         guard let enc = enc else { throw BFGError.sessionNotEstablished }
         // 加密发出
@@ -48,7 +54,7 @@ public final class LoopbackTransport: BFGTransport {
         return replyPlain
     }
 
-    public func sendSession(_ plain: [UInt8]) async throws -> [UInt8]? {
+    public func sendSession(_ plain: [UInt8], timeoutSeconds: Double) async throws -> [UInt8]? {
         guard let enc = enc, sessionReady else { throw BFGError.sessionNotEstablished }
         // 加密发出（counter 写帧尾）
         let encrypted = try enc.encryptSn(plain, counter: nextCounter())
