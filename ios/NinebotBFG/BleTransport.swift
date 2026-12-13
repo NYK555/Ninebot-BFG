@@ -3,16 +3,19 @@ import CoreBluetooth
 import BFGCore
 
 /// 扫描发现的一台 BLE 设备（用于设备列表展示与手动选择）。
+///
+/// 只收录名字（或广播原始字节）里含 14 位字母数字 SN 的设备，
+/// 也就是九号车辆；路边共享单车、耳机之类一律不收录。
 public struct DiscoveredDevice: Identifiable, Equatable {
     public let id: String            // CBPeripheral.identifier UUID 字符串
-    public let name: String          // 广播名 / 外设名（可能为空）
+    public let name: String          // 抽出来的 14 位 SN
+    public let rawName: String       // 原始蓝牙名（密钥派生必须用这个）
     public let rssi: Int
-    public let isLikelyVehicle: Bool // 名字像车（含"九号"/"ninebot"/14位SN）
+    /// 该设备已由系统蓝牙连接（例如九号官方 App / 系统设置里连着）。
+    /// 这类设备通常不再广播，只能通过 retrieveConnectedPeripherals 拿到。
+    public let systemConnected: Bool
 
-    public var displayName: String {
-        if name.isEmpty { return "未命名设备" }
-        return name
-    }
+    public var displayName: String { name }
 }
 
 /// 用 CoreBluetooth 实现的传输层。
@@ -109,10 +112,16 @@ public final class BleTransport: NSObject, BFGTransport {
         return decoded.plain
     }
 
-    // MARK: - 扫描（收集列表，供 UI 手动选择）
+    // MARK: - 扫描（只收录 14 位 SN 的车辆）
 
-    /// 扫描附近 BLE 设备，收集满 timeout 秒后返回列表。
-    /// 返回的列表按「像车的设备优先 + RSSI 强度」排序。
+    /// 扫描附近 BLE 设备，只保留名字含 14 位 SN 的车辆。
+    ///
+    /// 两个来源合并：
+    /// 1. `scanForPeripherals` —— 正在广播的车
+    /// 2. `retrieveConnectedPeripherals(withServices:)` —— 已被系统蓝牙连上的车
+    ///    （九号官方 App 常驻后台会把车连走，此时车不再广播，第 1 步永远扫不到）
+    ///
+    /// 返回前会去掉广播名里的中文前缀（「九号电动 4LDAG2629J0590」→ `4LDAG2629J0590`）。
     public func scanForDevices(timeout: TimeInterval = 8) async throws -> [DiscoveredDevice] {
         try await waitForBluetoothReady()
 
@@ -120,9 +129,18 @@ public final class BleTransport: NSObject, BFGTransport {
         discoveredPeripherals.removeAll()
         scanStopped = false
 
+        // 先把系统已连接的九号通道设备收进来
+        let connected = central.retrieveConnectedPeripherals(withServices: [Self.serviceUuid])
+        for p in connected {
+            register(peripheral: p, rawName: p.name, rssi: 0, systemConnected: true)
+        }
+
         let list: [DiscoveredDevice] = try await withCheckedThrowingContinuation { cont in
             self.scanContinuation = cont
-            self.central.scanForPeripherals(withServices: nil, options: nil)
+            self.central.scanForPeripherals(
+                withServices: nil,
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+            )
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 guard let self = self else { return }
@@ -132,28 +150,67 @@ public final class BleTransport: NSObject, BFGTransport {
         return list
     }
 
-    /// 结束扫描并返回收集到的列表。
+    /// 结束扫描并返回收集到的列表（系统已连接的排前面）。
     private func finishScan() {
         guard !scanStopped else { return }
         scanStopped = true
         if central.isScanning { central.stopScan() }
 
         let list = Array(discovered.values).sorted { a, b in
-            if a.isLikelyVehicle != b.isLikelyVehicle { return a.isLikelyVehicle }
+            if a.systemConnected != b.systemConnected { return a.systemConnected }
             return a.rssi > b.rssi
         }
         scanContinuation?.resume(returning: list)
         scanContinuation = nil
     }
 
-    /// 用户从列表里选中一台设备，连接它。
+    /// 收录一台设备；名字（或广播原始字节）里找不到 14 位 SN 就丢弃。
+    private func register(peripheral: CBPeripheral, rawName: String?, rssi: Int,
+                          systemConnected: Bool, advBytes: [UInt8]? = nil) {
+        guard let sn = Self.extractFourteenCharSN(rawName, advBytes: advBytes) else { return }
+        let id = peripheral.identifier.uuidString
+        let trimmed = (rawName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let original = trimmed.isEmpty ? sn : trimmed
+        // 同一台设备既可能被广播扫到，也可能被系统连接列表拿到；优先保留「系统已连接」这条。
+        if let old = discovered[id], old.systemConnected, !systemConnected { return }
+        discovered[id] = DiscoveredDevice(id: id, name: sn, rawName: original, rssi: rssi,
+                                          systemConnected: systemConnected)
+        discoveredPeripherals[id] = peripheral
+    }
+
+    /// 从名字里抽 14 位 SN（允许「九号电动 4LDAG2629J0590」「NB-4LDAG2629J0590」这类前后缀）。
+    /// 名字里抽不到时，再在广播原始字节里找一段 14 位纯字母数字的 ASCII。
+    public static func extractFourteenCharSN(_ rawName: String?, advBytes: [UInt8]? = nil) -> String? {
+        if let rawName = rawName {
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                // 连续 14 位字母数字，且两侧不是字母数字（避免从更长的串里截一半）
+                let pattern = "(?<![A-Za-z0-9])[A-Za-z0-9]{14}(?![A-Za-z0-9])"
+                if let r = name.range(of: pattern, options: .regularExpression) {
+                    let sn = String(name[r]).uppercased()
+                    if DeviceRecord.isFourteenCharSN(sn) { return sn }
+                }
+            }
+        }
+        guard let bytes = advBytes, bytes.count >= 14 else { return nil }
+        for start in 0...(bytes.count - 14) {
+            let slice = Array(bytes[start..<(start + 14)])
+            guard slice.allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) }) else { continue }
+            let sn = String(bytes: slice, encoding: .ascii)?.uppercased() ?? ""
+            if DeviceRecord.isFourteenCharSN(sn) { return sn }
+        }
+        return nil
+    }
+
+    /// 用户从列表里选中一台设备，连接它。返回原始蓝牙名（密钥派生要用它）。
     public func connectToDevice(id: String) async throws -> String {
         try await waitForBluetoothReady()
 
         guard let peripheral = discoveredPeripherals[id] else {
             throw BFGError.invalidFrame("所选设备已失效，请重新扫描")
         }
-        let name = discovered[id]?.name ?? peripheral.name ?? ""
+        let device = discovered[id]
+        let rawName = device?.rawName ?? peripheral.name ?? ""
 
         // 复位连接期状态，避免上一次连接残留
         tx = nil
@@ -162,17 +219,20 @@ public final class BleTransport: NSObject, BFGTransport {
 
         self.peripheral = peripheral
         peripheral.delegate = self
-        central.connect(peripheral, options: nil)
 
-        // 连接
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            connectedContinuation = cont
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
-                guard let self = self else { return }
-                if let c = self.connectedContinuation {
-                    self.connectedContinuation = nil
-                    c.resume(throwing: BFGError.invalidFrame("连接超时"))
+        // 已由系统连着的车（官方 App / 设置里连着）：再 connect 一次即可接管，不必断开。
+        if peripheral.state != .connected {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                connectedContinuation = cont
+                central.connect(peripheral, options: nil)
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard let self = self else { return }
+                    if let c = self.connectedContinuation {
+                        self.connectedContinuation = nil
+                        c.resume(throwing: BFGError.invalidFrame(
+                            "连接超时；若车辆已被九号官方 App 占用，请先在系统蓝牙里断开它再重试"))
+                    }
                 }
             }
         }
@@ -184,7 +244,7 @@ public final class BleTransport: NSObject, BFGTransport {
         // 之后上层才发 PRE_COMM。否则通知未就绪就发数据，车端收不到 → PRE_COMM 返回空。
         try await waitNotifyReady()
 
-        return name
+        return rawName
     }
 
     private func waitForBluetoothReady() async throws {
@@ -267,7 +327,7 @@ public final class BleTransport: NSObject, BFGTransport {
         let bytes = [UInt8](data)
         pendingBuffer.append(contentsOf: bytes)
 
-        // 简化：假设一次通知就是完整帧
+        // 一次通知就是一整帧（对齐 Android handleNotify：不拼包，只做 150ms 去重）
         guard let continuation = pendingContinuation else { return }
         pendingContinuation = nil
         continuation.resume(returning: pendingBuffer)
@@ -279,16 +339,6 @@ public final class BleTransport: NSObject, BFGTransport {
         sendCounter = (sendCounter % 0xFFFF) + 1
         return c
     }
-
-    /// 判断设备名是否像目标车（含九号字样或 14 位 SN）。
-    private static func looksLikeVehicle(_ name: String?) -> Bool {
-        guard let n = name, !n.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
-        let v = n.trimmingCharacters(in: .whitespaces)
-        if v.range(of: "九号", options: String.CompareOptions.caseInsensitive) != nil { return true }
-        if v.range(of: "ninebot", options: String.CompareOptions.caseInsensitive) != nil { return true }
-        if v.range(of: "^[A-Z0-9]{14}$", options: String.CompareOptions.regularExpression) != nil { return true }
-        return false
-    }
 }
 
 // MARK: - CBCentralManagerDelegate
@@ -298,25 +348,23 @@ extension BleTransport: CBCentralManagerDelegate {
         // 蓝牙状态变化（扫描前 waitForBluetoothReady 会轮询）
     }
 
-    /// 扫描到外设：全部收集进列表，交给 UI 展示供用户选择。
+    /// 扫描到外设：名字（或广播原始字节）里含 14 位 SN 才收录，其余（共享单车、耳机等）直接忽略。
     public func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                                advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String
             ?? peripheral.name
-            ?? ""
 
-        // 跳过无名设备（无法展示、无法选择）
-        guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        // 广播原始字节：有些车广播名是「九号电动」之类，SN 只藏在 manufacturer/service data 里
+        var advBytes: [UInt8] = []
+        for key in [CBAdvertisementDataManufacturerDataKey, CBAdvertisementDataServiceDataKey] {
+            if let d = advertisementData[key] as? Data { advBytes.append(contentsOf: [UInt8](d)) }
+            if let m = advertisementData[key] as? [CBUUID: Data] {
+                for v in m.values { advBytes.append(contentsOf: [UInt8](v)) }
+            }
+        }
 
-        let id = peripheral.identifier.uuidString
-        let device = DiscoveredDevice(
-            id: id,
-            name: name.trimmingCharacters(in: .whitespaces),
-            rssi: RSSI.intValue,
-            isLikelyVehicle: Self.looksLikeVehicle(name)
-        )
-        discovered[id] = device
-        discoveredPeripherals[id] = peripheral
+        register(peripheral: peripheral, rawName: name, rssi: RSSI.intValue,
+                 systemConnected: false, advBytes: advBytes.isEmpty ? nil : advBytes)
     }
 
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
