@@ -34,6 +34,9 @@ public final class BFGVehicleSimulator {
     public var disColorDisplayVersion: UInt16
     public var disCentreVersion: UInt16
     public var disMeterVersion: UInt16
+    /// 诊断寄存器（只读，用于验证 2 字节假设）。
+    public var disBatteryVoltage: UInt16
+    public var disSoc: UInt16
     public var serial: String
 
     public private(set) var log: [String] = []
@@ -54,6 +57,9 @@ public final class BFGVehicleSimulator {
         self.disColorDisplayVersion = UInt16(DashboardWritePolicy.colorDisplayVersion)
         self.disCentreVersion = UInt16(DashboardWritePolicy.centreVersion)
         self.disMeterVersion = UInt16(DashboardWritePolicy.meterVersion)
+        // 诊断值：0x52 是 60V 档，电池电压按 60V 标称给 0.1V 单位
+        self.disBatteryVoltage = 600
+        self.disSoc = 85
     }
 
     /// 客户端传输层把解密后的明文交给这里，这里处理后返回明文应答。
@@ -172,6 +178,8 @@ public final class BFGVehicleSimulator {
         case (NinebotFrame.Port.dashboard, 0x1A): payload = disDashboardVersion
         case (NinebotFrame.Port.dashboard, 0xD1): payload = disColorDisplayVersion
         case (NinebotFrame.Port.dashboard, 0x3D): payload = disMeterVersion
+        case (NinebotFrame.Port.dashboard, 0xB1): payload = disBatteryVoltage
+        case (NinebotFrame.Port.dashboard, 0xB5): payload = disSoc
         case (NinebotFrame.Port.centre, 0x02): payload = disCentreVersion
         default:
             log.append("车辆：不支持的读 dst=0x\(String(dst, radix: 16)) idx=0x\(String(index, radix: 16))")
