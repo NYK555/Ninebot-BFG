@@ -52,7 +52,8 @@ public final class BFGVehicleSimulator {
         self.capacity = UInt16(BfgProfileCatalog.expectedCore(0x12))
         self.disConfigRaw = 0x52  // 60V
         self.disEnergyWh = 720
-        self.disRemainingMah = 12000
+        // 剩余容量必须与 SOC 自洽：0x44/0x1C 应等于 SOC（85%）
+        self.disRemainingMah = UInt16(Double(self.capacity) * 0.85)
         self.disDashboardVersion = UInt16(DashboardWritePolicy.dashboardVersion)
         self.disColorDisplayVersion = UInt16(DashboardWritePolicy.colorDisplayVersion)
         self.disCentreVersion = UInt16(DashboardWritePolicy.centreVersion)
