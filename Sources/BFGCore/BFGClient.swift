@@ -48,65 +48,136 @@ public final class BFGClient {
 
     // MARK: - 配对
 
-    /// 完整配对流程：PRE_COMM → AUTH → SET_PWD。
+    /// 完整配对流程，严格对齐 Android `BfgBleClient` 状态机：
     ///
-    /// 现场生成 32 字节密钥，经 SET_PWD 写给车端，车端按键确认。
-    /// 密钥存入 credentials（iOS 用 Keychain，跨启动有效）。
+    /// 1. PRE_COMM（initialKey 加密）→ 应答含 authParam16 + SN14
+    /// 2. 现场生成 32 字节密钥；用 (password[0..16], authParam) 建立会话
+    /// 3. 发 3 次 AUTH 探测（encryptSn），间隔 510ms（官方流程如此）
+    /// 4. 改用蓝牙名派生密钥（establishNameSession）发 SET_PWD（32 字节密钥）
+    /// 5. 等车端按键确认（最长 60 秒）→ 应答 status=1 表示确认
+    /// 6. 用新凭据重新建立会话 + AUTH 验证
+    ///
     /// 返回车辆 SN（14 位）。
     @discardableResult
     public func pair(deviceName: String) async throws -> String {
         transport.configure(deviceName: deviceName)
         diag.log("开始配对，蓝牙名 = \(deviceName)")
 
-        // 1. PRE_COMM：用 initialKey 加解密，从应答里取出车辆 SN
-        let preCommPlain = try await transport.sendPreComm(NinebotFrame.preComm)
-        guard let preCommPlain = preCommPlain else {
+        // 1. PRE_COMM：取 authParam + SN
+        guard let preCommPlain = try await transport.sendPreComm(NinebotFrame.preComm) else {
             throw BFGError.invalidFrame("PRE_COMM 无回复")
         }
-        let sn = try extractSerial(fromPreComm: preCommPlain)
+        let (authParam, serialBytes) = try parsePreComm(preCommPlain)
+        let sn = String(bytes: serialBytes, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard DeviceRecord.isFourteenCharSN(sn) else {
-            throw BFGError.invalidFrame("PRE_COMM 未返回合法 14 位 SN（得到 \(sn)）")
+            throw BFGError.invalidFrame("PRE_COMM 未返回合法 14 位 SN（得到 \"\(sn)\"）")
         }
         diag.log("PRE_COMM 收到 SN = \(sn)")
 
-        // 2. AUTH：14 字节 SN，明文直传
-        let authPlain = NinebotFrame.authHeader + Array(sn.utf8.prefix(14))
-        let authReply = try await transport.sendHandshake(authPlain)
-        guard let authReply = authReply,
-              NinebotFrame.isFrame(authReply, src: NinebotFrame.Port.bleBoard, dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.auth),
-              authReply.count >= 7, authReply[6] == 0x01 else {
-            throw BFGError.authTimeout
+        // 2. 生成 32 字节密钥，用 (pwd[0..16], authParam) 建立会话
+        let pwd32 = Self.randomBytes(32)
+        let pwd16 = Array(pwd32.prefix(16))
+        try transport.establishSession(password16: pwd16, authParam16: authParam)
+        diag.log("已用现场密钥建立会话")
+
+        // 3. 三次 AUTH 探测（官方流程如此，车端才会接受后续 SET_PWD）
+        let authPlain = NinebotFrame.authHeader + serialBytes
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                try await Task.sleep(nanoseconds: 510_000_000)
+            }
+            // 探测阶段车端不回应答，忽略返回值
+            _ = try? await transport.sendSession(authPlain, timeoutSeconds: 2)
+            diag.log("AUTH 探测 \(attempt + 1)/3 已发送")
         }
-        diag.log("AUTH 成功")
 
-        // 3. SET_PWD：现场生成 32 字节密钥，明文直传（帧本身有 Enc2 保护之外的物理近场确认）
-        let pwd = Self.randomBytes(32)
-        let setPwdPlain = NinebotFrame.setPwdHeader + pwd
-        let setPwdReply = try await transport.sendHandshake(setPwdPlain)
-        guard let setPwdReply = setPwdReply,
-              NinebotFrame.isFrame(setPwdReply, src: NinebotFrame.Port.bleBoard, dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.setPwd),
-              setPwdReply.count >= 7, setPwdReply[6] == 0x01 else {
-            throw BFGError.invalidFrame("SET_PWD 无回复或被拒绝")
+        // 4. 切到蓝牙名派生密钥，发 SET_PWD
+        try transport.establishNameSession(authParam16: authParam)
+        let setPwdPlain = NinebotFrame.setPwdHeader + pwd32
+        diag.log("SET_PWD 已发送，等待车端按键确认（60 秒内）")
+
+        // 5. 等车端按键确认
+        let confirmReply = try await transport.sendSession(setPwdPlain, timeoutSeconds: 60)
+        guard let confirmReply = confirmReply else {
+            throw BFGError.invalidFrame("配对确认超时；请唤醒车辆后重试")
         }
-        diag.log("SET_PWD 成功")
+        guard NinebotFrame.isFrame(confirmReply, src: NinebotFrame.Port.bleBoard, dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.setPwd) else {
+            throw BFGError.invalidFrame("车辆返回了无法识别的配对状态")
+        }
+        guard confirmReply.count >= 7 else {
+            throw BFGError.invalidFrame("配对应答过短")
+        }
+        if confirmReply[6] == 0 {
+            // 车端还没按键，继续等一次
+            diag.log("车端尚未确认，继续等待按键…")
+            guard let second = try await transport.sendSession(setPwdPlain, timeoutSeconds: 60), second.count >= 7 else {
+                throw BFGError.invalidFrame("配对确认超时；请唤醒车辆后重试")
+            }
+            guard second[6] == 1 else { throw BFGError.invalidFrame("车辆拒绝了配对请求") }
+        } else if confirmReply[6] != 1 {
+            throw BFGError.invalidFrame("车辆拒绝了配对请求")
+        }
+        diag.log("车端已确认配对")
 
-        // 告诉传输层用新密钥建立会话（之后的读写走 sessionKey）
-        try transport.establishSession(password16: Array(pwd.prefix(16)), authParam16: Array(pwd.suffix(16)))
-        diag.log("会话已建立，密钥已存入凭据存储")
+        // 6. 用新凭据重新建立会话 + AUTH 验证
+        try transport.establishSession(password16: pwd16, authParam16: authParam)
+        let verifyReply = try await transport.sendSession(authPlain, timeoutSeconds: 6)
+        guard let verifyReply = verifyReply,
+              NinebotFrame.isFrame(verifyReply, src: NinebotFrame.Port.bleBoard, dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.auth),
+              verifyReply.count >= 7, verifyReply[6] == 1 else {
+            throw BFGError.invalidFrame("车端已确认，但新凭据认证失败；请重新连接验证")
+        }
+        diag.log("新凭据认证成功")
 
-        // 存入凭据存储（iOS 用 Keychain，跨启动有效；Android 版仅内存，冷启动失效）
-        credentials.save(deviceKey: sn, serial: sn, password32: pwd)
+        credentials.save(deviceKey: sn, serial: sn, password32: pwd32)
+        diag.log("配对完成，密钥已存入钥匙串")
         return sn
     }
 
+    /// 解析 PRE_COMM 应答：`5A A5 LEN 04 3E 5B status authParam[16] SN[14]`
+    private func parsePreComm(_ plain: [UInt8]) throws -> (authParam: [UInt8], serial: [UInt8]) {
+        guard NinebotFrame.isFrame(plain, src: NinebotFrame.Port.bleBoard, dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.preComm) else {
+            throw BFGError.invalidFrame("PRE_COMM 回复格式不符")
+        }
+        guard plain.count >= 37 else {
+            throw BFGError.invalidFrame("PRE_COMM 回复过短（\(plain.count) 字节）")
+        }
+        // 原版：[7..23) = authParam16，[23..37) = SN14
+        let authParam = Array(plain[7..<23])
+        let serial = Array(plain[23..<37])
+        return (authParam, serial)
+    }
+    }
+
     /// 用已保存的密钥恢复会话（跳过配对，免按键重连）。
+    ///
+    /// 关键：authParam 必须来自车端 PRE_COMM 应答，不能用密码派生。
     public func resumeSession(deviceKey sn: String) async throws {
         guard let pwd = credentials.load(deviceKey: sn), pwd.count == 32 else {
             throw BFGError.sessionNotEstablished
         }
         transport.configure(deviceName: sn)
-        try transport.establishSession(password16: Array(pwd.prefix(16)), authParam16: Array(pwd.suffix(16)))
-        diag.log("凭据存储恢复会话，设备 = \(sn)")
+
+        // 取车端 authParam
+        guard let preCommPlain = try await transport.sendPreComm(NinebotFrame.preComm) else {
+            throw BFGError.invalidFrame("PRE_COMM 无回复")
+        }
+        let (authParam, serialBytes) = try parsePreComm(preCommPlain)
+        let serial = String(bytes: serialBytes, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if DeviceRecord.isFourteenCharSN(serial), serial != sn {
+            diag.log("警告：车端 SN=\(serial) 与所选设备 \(sn) 不一致")
+        }
+
+        try transport.establishSession(password16: Array(pwd.prefix(16)), authParam16: authParam)
+
+        // AUTH 验证
+        let authPlain = NinebotFrame.authHeader + serialBytes
+        guard let reply = try await transport.sendSession(authPlain, timeoutSeconds: 6),
+              NinebotFrame.isFrame(reply, src: NinebotFrame.Port.bleBoard, dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.auth),
+              reply.count >= 7, reply[6] == 1 else {
+            throw BFGError.authTimeout
+        }
+        diag.log("凭据存储恢复会话并认证成功，设备 = \(sn)")
     }
 
     // MARK: - 读取 / 写入
@@ -302,24 +373,14 @@ public final class BFGClient {
         return resolved.selectedCapacity
     }
 
-    /// 从 PRE_COMM 应答中提取 14 位 SN。
-    /// 应答格式：`5A A5 LEN 04 3E 5B status SN[14] ...`
-    private func extractSerial(fromPreComm plain: [UInt8]) throws -> String {
-        guard NinebotFrame.isFrame(plain, src: NinebotFrame.Port.bleBoard, dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.preComm) else {
-            throw BFGError.invalidFrame("PRE_COMM 回复格式不符")
-        }
-        guard plain.count >= 21 else {
-            throw BFGError.invalidFrame("PRE_COMM 回复过短，无 SN")
-        }
-        let snBytes = Array(plain[7..<21])
-        let sn = String(bytes: snBytes, encoding: .ascii) ?? ""
-        return sn.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     private static func randomBytes(_ n: Int) -> [UInt8] {
         var buf = [UInt8](repeating: 0, count: n)
+        #if canImport(Security)
         let status = SecRandomCopyBytes(kSecRandomDefault, n, &buf)
         precondition(status == errSecSuccess)
+        #else
+        for i in 0..<n { buf[i] = UInt8.random(in: 0...255) }
+        #endif
         return buf
     }
 }
