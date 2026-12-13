@@ -89,6 +89,34 @@ final class CapacityInferenceTests: XCTestCase {
         XCTAssertFalse(why.contains("溢出") && !why.contains("不是寄存器溢出"), "不应误导为溢出: \(why)")
     }
 
+    /// 解释文本不能说「计量模块续航偏低」—— 实测 87km 是准的，
+    /// 偏低的是九号 App（72.4km）。这是曾经归因反过的方向，加测试防回归。
+    func testExplanationDoesNotBlameMeterRange() throws {
+        let why = try XCTUnwrap(CapacityBasisMismatch.explanation(
+            registerFull: 65500, realCapacity: 80000, referenceVoltage: 50.81))
+        XCTAssertTrue(why.contains("续航是准的"), "必须说明计量模块续航准确，实际: \(why)")
+        XCTAssertTrue(why.contains("能量守恒"), "必须给出能量守恒依据，实际: \(why)")
+        XCTAssertFalse(why.contains("显示偏低"), "不应说计量模块显示偏低，实际: \(why)")
+        XCTAssertFalse(why.contains("续航等比偏低"), "不应说续航偏低，实际: \(why)")
+    }
+
+    /// 实车续航对比：计量模块 87km 准确，九号 App 72.4km 偏低约 20%。
+    func testRealVehicleRangeComparison() {
+        // 剩余能量 64.8Ah × 41.6V = 2695.7Wh
+        let eRem = 64.8 * 41.6
+        // 两边隐含电耗
+        let meterKwh100 = eRem / 87.0 * 100 / 1000
+        let appKwh100 = eRem / 72.4 * 100 / 1000
+        XCTAssertEqual(meterKwh100, 3.10, accuracy: 0.01, "计量模块电耗应合理")
+        XCTAssertEqual(appKwh100, 3.72, accuracy: 0.01, "App 电耗应偏高")
+        XCTAssertGreaterThan(appKwh100, meterKwh100)
+
+        // App 偏低比例应接近归一化系数
+        let appRatio = 72.4 / 87.0
+        let norm = 53.055 * 41.6 / eRem
+        XCTAssertEqual(appRatio, norm, accuracy: 0.02, "App 偏低应接近归一化系数")
+    }
+
     /// 容量相同不报警。
     func testNoExplanationForEqualCapacity() {
         XCTAssertNil(CapacityBasisMismatch.explanation(
