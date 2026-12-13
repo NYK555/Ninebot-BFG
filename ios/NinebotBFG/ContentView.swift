@@ -36,6 +36,8 @@ struct ContentView: View {
         /// 仪表 0x92 原始值（与 Profile 的电压档是两个独立模块）
         var disConfigRaw: Int = -1
         var disVoltage: Int = -1
+        /// 诊断读取的原始值（只读，不参与写入判断）
+        var diagnostics: [String: Int] = [:]
     }
 
     /// 当前车的原车参数备份。
@@ -109,6 +111,24 @@ struct ContentView: View {
                                     + "容量档无法按真实容量写入，建议只校正电压、不动容量。")
                                     .font(.footnote)
                                     .foregroundColor(.secondary)
+                            }
+
+                            if !r.diagnostics.isEmpty {
+                                DisclosureGroup("诊断读数（只读，仅供参考）") {
+                                    if let wide = r.diagnostics["DIS:0x92x2"] {
+                                        LabeledContent("0x92 双字节", value: String(format: "0x%04X", wide))
+                                    }
+                                    if let v = r.diagnostics["DIS:0xB1"] {
+                                        LabeledContent("0xB1", value: "\(v)（≈\(String(format: "%.1f", Double(v) / 10.0))V）")
+                                    }
+                                    if let s = r.diagnostics["DIS:0xB5"] {
+                                        LabeledContent("0xB5 仪表 SOC", value: "\(s)%")
+                                    }
+                                    Text("这些寄存器仅用于核实仪表是否用 2 字节存配置，不参与任何写入判断。")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                }
+                                .font(.footnote)
                             }
                         }
                     }
@@ -192,7 +212,8 @@ struct ContentView: View {
             try await ensureSession(c)
             let r = try await c.restore(from: b)
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
-                             disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw))
+                             disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
+                             diagnostics: r.diagnostics)
             status = "已恢复原车参数"
             logger.action("恢复完成：Profile=0x\(String(r.profile, radix: 16)) DIS=0x\(String(r.disConfigRaw, radix: 16))")
         } catch {
@@ -514,7 +535,8 @@ struct ContentView: View {
             try await ensureSession(c)
             let r = try await c.execute(operation: .readOnly, deviceKey: sn)
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
-                             disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw))
+                             disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
+                             diagnostics: r.diagnostics)
             status = "读取完成"
             logger.action("读取完成：SOC=\(r.soc)% 容量=\(r.capacity)mAh 电压=\(r.nominalVoltage)V")
 
