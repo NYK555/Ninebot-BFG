@@ -74,18 +74,28 @@ struct ContentView: View {
                         }
                         .disabled(busy || sn.isEmpty)
                         if let r = result {
+                            // 以仪表为准：仪表显示是用户实际看到的，且 0x92 编码已实证可用。
+                            let meterVoltage = r.disVoltage > 0 ? r.disVoltage : BfgProfileCatalog.nominalVoltage(r.profile)
+                            let gaugeVoltage = BfgProfileCatalog.nominalVoltage(r.profile)
+                            LabeledContent("仪表显示电压（准）", value: "\(meterVoltage) V")
+                            LabeledContent("仪表配置 0x92", value: "0x\(String(format: "%02X", r.disConfigRaw))")
+                            LabeledContent("计量模块电压", value: gaugeVoltage > 0 ? "\(gaugeVoltage) V" : "无法识别")
                             LabeledContent("Profile", value: "0x\(String(format: "%02X", r.profile))")
-                            LabeledContent("计量模块电压", value: "\(BfgProfileCatalog.nominalVoltage(r.profile)) V")
-                            LabeledContent("计量模块容量", value: BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(r.profile)))
+                            LabeledContent("计量模块容量档", value: BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(r.profile)))
                             LabeledContent("SOC", value: "\(r.soc)%")
-                            LabeledContent("实测容量 0x1C", value: "\(r.capacity) mAh")
-                            if r.disConfigRaw >= 0 {
-                                LabeledContent("仪表配置 0x92", value: "0x\(String(format: "%02X", r.disConfigRaw))（\(r.disVoltage)V）")
-                            }
-                            if r.disVoltage > 0, BfgProfileCatalog.nominalVoltage(r.profile) != r.disVoltage {
-                                Text("计量模块 \(BfgProfileCatalog.nominalVoltage(r.profile))V 与仪表 \(r.disVoltage)V 不一致，这是车辆当前的真实状态。本工具只写计量模块，不改仪表。")
+                            LabeledContent("电池实测满容量 0x1C", value: "\(r.capacity) mAh（\(BfgProfileCatalog.capacityText(r.capacity))）")
+
+                            if meterVoltage > 0, gaugeVoltage > 0, meterVoltage != gaugeVoltage {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("计量模块记的是 \(gaugeVoltage)V，仪表显示 \(meterVoltage)V。以仪表为准，计量模块需要改成 \(meterVoltage)V。")
+                                        .font(.footnote)
+                                        .foregroundColor(.orange)
+                                    Button(role: .destructive, action: { Task { await correctGaugeVoltage(to: meterVoltage) } }) {
+                                        Text("按仪表校正计量模块为 \(meterVoltage)V")
+                                    }
+                                    .disabled(busy || sn.isEmpty)
                                     .font(.footnote)
-                                    .foregroundColor(.orange)
+                                }
                             }
                         }
                     }
@@ -216,6 +226,13 @@ struct ContentView: View {
             .disabled(busy || sn.isEmpty || selectedProfileByte == nil)
 
             Text("只写计量模块 Profile（电压档 + 容量），不动仪表配置。写入后自动回读核验。")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+
+            // 容量上限必须说清楚：Profile 只有 4 位容量码，物理上写不进大容量。
+            Text("容量上限：Profile 的容量只有 4 位（16 档），固件表最大 \(BfgProfileCatalog.capacityText(BfgProfileCatalog.maxSupportedCapacity))。"
+                + "80、88、100、120、150、175 Ah 在协议里没有对应编码，无法写入。"
+                + "若你的电池标称容量更大，请选择实际可用的最近档位，或以电池实测满容量 0x1C 为准。")
                 .font(.footnote)
                 .foregroundColor(.secondary)
         }
@@ -496,24 +513,92 @@ struct ContentView: View {
                 logger.error("原车参数不完整，未能保存备份（写入将被拒绝）")
             }
 
-            // 用读到的电压/容量回填写入选择（只回填表里真实存在的档位）
-            // 注意用 Profile 的**配置容量**回填，不要用 0x1C 的实测容量：
-            // 0x1C 是电池实际满容量（你这台是 65500mAh），可能不在固件表内。
-            if r.nominalVoltage > 0 {
-                selectedVoltage = r.nominalVoltage
+            // 回填写入选择。
+            //
+            // 电压：**以仪表显示为准**。仪表是用户实际看到的，且 0x92 编码已实证可用；
+            // 计量模块的 Profile 电压码可能配错（实车就出现过仪表 48V、计量 60V）。
+            // 所以这里优先取仪表电压，取不到才退回 Profile。
+            let meterV = DisVoltageConfig.nominalVoltage(r.disConfigRaw)
+            let gaugeV = BfgProfileCatalog.nominalVoltage(r.profile)
+            let authoritative = meterV > 0 ? meterV : gaugeV
+            if authoritative > 0 {
+                selectedVoltage = authoritative
             }
+            if meterV > 0, gaugeV > 0, meterV != gaugeV {
+                logger.error("电压不一致：仪表=\(meterV)V，计量模块=\(gaugeV)V。按规则以仪表为准，写入目标电压默认设为 \(meterV)V。")
+            }
+
+            // 容量：用 Profile 的配置容量回填（0x1C 是电池实测满容量，可能超出固件表）
             let configured = BfgProfileCatalog.expectedCore(r.profile)
-            if configured > 0, capacityOptions.contains(configured) {
+            if configured > 0, BfgProfileCatalog.capacities(forVoltage: selectedVoltage).contains(configured) {
                 selectedCapacityMah = configured
             }
-            logger.info("当前车辆：Profile=0x\(String(format: "%02X", r.profile))"
-                + "（\(BfgProfileCatalog.nominalVoltage(r.profile))V / \(BfgProfileCatalog.capacityText(configured))）"
-                + "，仪表 0x92=0x\(String(format: "%02X", r.disConfigRaw))"
-                + "（\(DisVoltageConfig.nominalVoltage(r.disConfigRaw))V）"
-                + "，电池实测满容量=\(r.capacity)mAh")
+            logger.info("当前车辆：仪表=\(authoritative)V，计量 Profile=0x\(String(format: "%02X", r.profile))"
+                + "（\(gaugeV)V / \(BfgProfileCatalog.capacityText(configured))），"
+                + "电池实测满容量=\(r.capacity)mAh（\(BfgProfileCatalog.capacityText(r.capacity))）")
         } catch {
             status = "读取失败"
             logger.error("读取失败：\(error)")
+        }
+    }
+
+    /// 按仪表显示的电压校正计量模块，**保持当前容量档不变**。
+    ///
+    /// 只改 Profile 的电压码（低半字节），容量 index（高半字节）原样保留。
+    /// 这样即使容量档不在固件表里（例如车上是 26Ah 而表里没这个组合），
+    /// 也能只把电压纠正过来，不会连带改掉容量。
+    private func correctGaugeVoltage(to voltage: Int) async {
+        guard let c = client, let r = result else { return }
+
+        let index = (r.profile >> 4) & 0x0F
+        let target = BfgProfileCatalog.profile(capacityIndex: index, voltage: voltage)
+        guard target > 0 else {
+            logger.error("无法为 \(voltage)V 构造 Profile（当前 index=\(index)）")
+            status = "校正失败"
+            return
+        }
+        guard target != r.profile else {
+            logger.info("计量模块电压已是 \(voltage)V，无需校正")
+            return
+        }
+
+        let gaugeV = BfgProfileCatalog.nominalVoltage(r.profile)
+        let capText = BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(target))
+        let ok = await confirmDialog(
+            title: "按仪表校正计量模块",
+            message: "计量模块：\(gaugeV)V → \(voltage)V（以仪表为准）\n"
+                + "容量档保持不变：\(capText)\n"
+                + "Profile：0x\(String(format: "%02X", r.profile)) → 0x\(String(format: "%02X", target))\n\n"
+                + "写入前已备份原车参数，可随时恢复。确认校正？")
+        guard ok else {
+            logger.info("用户取消电压校正")
+            return
+        }
+
+        busy = true
+        status = "校正中…"
+        logger.action("按仪表校正计量模块电压：\(gaugeV)V → \(voltage)V，Profile 0x\(String(format: "%02X", r.profile)) → 0x\(String(format: "%02X", target))")
+        defer { busy = false }
+
+        do {
+            try await ensureSession(c)
+            let out = try await c.execute(operation: .writeProfile(UInt8(target)), deviceKey: sn)
+            let after = out.afterProfile >= 0 ? out.afterProfile : out.profile
+            result = Readout(profile: after, soc: out.soc, capacity: out.capacity,
+                             voltage: BfgProfileCatalog.nominalVoltage(after),
+                             disConfigRaw: out.disConfigRaw,
+                             disVoltage: DisVoltageConfig.nominalVoltage(out.disConfigRaw))
+            if out.verified {
+                status = "校正完成，核验通过"
+                logger.action("校正成功：计量模块现为 \(BfgProfileCatalog.nominalVoltage(after))V / \(BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(after)))")
+            } else {
+                status = "校正已发送，未通过核验"
+                logger.error("校正未通过核验，实际 Profile=0x\(String(format: "%02X", after))")
+            }
+            backup = c.loadBackup(serial: sn)
+        } catch {
+            status = "校正失败"
+            logger.error("校正失败：\(error)")
         }
     }
 
