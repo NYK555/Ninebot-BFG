@@ -7,6 +7,8 @@ import BFGCore
 struct ContentView: View {
     @State private var status = "就绪"
     @State private var sn = ""
+    /// 电池真实满容量（mAh），用于判定 0x1C 是溢出还是电压基准失配。
+    @State private var realCapacityMahInput: Int = 80000
     @State private var result: Readout?
     @State private var busy = false
     @State private var client: BFGClient?
@@ -44,6 +46,10 @@ struct ContentView: View {
         var remainingMah: Int = -1
         /// 0x44/0x1C 是否与 SOC 吻合（验证 0x1C 是满容量）
         var capacityRatioMatchesSoc = false
+        /// 计量模块参考电压（V），来自 DIS 0xB1
+        var referenceVoltage: Double = -1
+        /// 0x1C × 参考电压 得到的能量（Wh）
+        var energyWhStored: Int?
     }
 
     /// 当前车的原车参数备份。
@@ -119,15 +125,35 @@ struct ContentView: View {
                                 }
                             }
 
-                            // 容量缩放说明：0x1C 贴近 16 位上限时，真实容量被压缩存储，
-                            // 仪表用压缩值算续航会等比低估。这是协议硬限制，不是配置错误。
-                            if r.capacity > 0, CapacityScaleFactor.looksScaled(r.capacity) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("满容量 0x1C 已贴近 16 位上限 \(CapacityScaleFactor.maxRegisterValue)mAh。"
-                                        + "若电池真实容量超过 65.5Ah，固件会压缩存储，仪表续航将等比偏低。")
-                                        .font(.footnote)
-                                        .foregroundColor(.orange)
-                                    Text("这属于协议表示范围限制，无法通过写 Profile 容量档修正 —— 容量档最大仅 \(BfgProfileCatalog.capacityText(BfgProfileCatalog.maxSupportedCapacity))，反而会离真实容量更远。")
+                            // 容量偏差分析：用能量守恒区分「16 位溢出」和「电压基准失配」。
+                            if r.capacity > 0, r.referenceVoltage > 0 {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    LabeledContent("0x1C × 0xB1",
+                                                   value: "\(r.energyWhStored ?? 0) Wh")
+                                    HStack {
+                                        Text("电池真实容量")
+                                            .font(.footnote)
+                                        Spacer()
+                                        TextField("例如 80000", value: $realCapacityMahInput, format: .number)
+                                            .keyboardType(.numberPad)
+                                            .multilineTextAlignment(.trailing)
+                                            .frame(width: 110)
+                                        Text("mAh").font(.footnote)
+                                    }
+                                    if let why = r.evaluateCapacityBasis(realCapacity: realCapacityMahInput) {
+                                        Text(why)
+                                            .font(.footnote)
+                                            .foregroundColor(.orange)
+                                        if let v = r.inferNominalVoltage(realCapacity: realCapacityMahInput) {
+                                            Text("反推电池标称电压 \(String(format: "%.2f", v))V"
+                                                + (CapacityBasisMismatch.batteryPackHint(nominalVoltage: v).map { "（\($0)）" } ?? "")
+                                                + "。计量模块按 \(String(format: "%.2f", r.referenceVoltage))V 折算，属于电压体系失配。")
+                                                .font(.footnote)
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Text("0x1C 是 16 位寄存器（上限 \(CapacityBasisMismatch.maxRegisterValue)mAh）。"
+                                        + "它可能因电压基准不同而偏小，不一定代表电池容量真的不足。")
                                         .font(.footnote)
                                         .foregroundColor(.secondary)
                                 }
@@ -229,7 +255,9 @@ struct ContentView: View {
                              disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
                              diagnostics: r.diagnostics, disSoc: r.disSoc,
                              remainingMah: r.remainingMah,
-                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc)
+                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc,
+                             referenceVoltage: r.referenceVoltage,
+                             energyWhStored: r.energyWhStored)
             status = "已恢复原车参数"
             logger.action("恢复完成：Profile=0x\(String(r.profile, radix: 16)) DIS=0x\(String(r.disConfigRaw, radix: 16))")
         } catch {
@@ -554,7 +582,9 @@ struct ContentView: View {
                              disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
                              diagnostics: r.diagnostics, disSoc: r.disSoc,
                              remainingMah: r.remainingMah,
-                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc)
+                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc,
+                             referenceVoltage: r.referenceVoltage,
+                             energyWhStored: r.energyWhStored)
             status = "读取完成"
             logger.action("读取完成：SOC=\(r.soc)% 容量=\(r.capacity)mAh 电压=\(r.nominalVoltage)V")
 
@@ -593,9 +623,9 @@ struct ContentView: View {
             if r.capacityRatioMatchesSoc {
                 logger.info("0x44/0x1C = \(String(format: "%.2f", Double(r.remainingMah) / Double(r.capacity) * 100))%，与 SOC 一致 → 确认 0x1C 是满容量")
             }
-            if r.capacity > 0, CapacityScaleFactor.looksScaled(r.capacity) {
-                logger.error("满容量 0x1C=\(r.capacity)mAh 贴近 16 位上限 \(CapacityScaleFactor.maxRegisterValue)mAh。"
-                    + "若真实容量超过 65.5Ah，固件会压缩存储，仪表续航等比偏低（属协议表示范围限制，无法靠写容量档修正）。")
+            if r.capacity > 0, r.referenceVoltage > 0 {
+                logger.info("0x1C × 0xB1 = \(r.energyWhStored ?? 0)Wh（参考电压 \(String(format: "%.2f", r.referenceVoltage))V）")
+                logger.info("如需判定 0x1C 偏小的原因，请在界面填入电池真实容量（如 80000 mAh）")
             }
         } catch {
             status = "读取失败"
@@ -651,7 +681,9 @@ struct ContentView: View {
                              disVoltage: DisVoltageConfig.nominalVoltage(out.disConfigRaw),
                              disSoc: out.disSoc,
                              remainingMah: out.remainingMah,
-                             capacityRatioMatchesSoc: out.capacityRatioMatchesSoc)
+                             capacityRatioMatchesSoc: out.capacityRatioMatchesSoc,
+                             referenceVoltage: out.referenceVoltage,
+                             energyWhStored: out.energyWhStored)
             if out.verified {
                 status = "校正完成，核验通过"
                 logger.action("校正成功：计量模块现为 \(BfgProfileCatalog.nominalVoltage(after))V / \(BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(after)))")
@@ -712,7 +744,9 @@ struct ContentView: View {
                              disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
                              disSoc: r.disSoc,
                              remainingMah: r.remainingMah,
-                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc)
+                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc,
+                             referenceVoltage: r.referenceVoltage,
+                             energyWhStored: r.energyWhStored)
             if r.verified {
                 status = "写入完成，核验通过"
                 logger.action("写入完成，回读核验通过（\(r.verifyReads) 次读取），实际 Profile=0x\(String(r.afterProfile, radix: 16))")
