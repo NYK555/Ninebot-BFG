@@ -22,6 +22,8 @@ public final class BFGClient {
         public var dashboardVersion: Int = -1
         public var meterVersion: Int = -1
         public var centreVersion: Int = -1
+        /// 彩屏仪表版本（DIS 0xD1），与计量模块版本是两回事。
+        public var colorDisplayVersion: Int = -1
         public var energyWh: Int = -1
         public var remainingMah: Int = -1
         public var scannedCapacity: Int = -1
@@ -34,16 +36,23 @@ public final class BFGClient {
         public var decision: CommunicationModeResolver.Decision?
         public var serial: String = ""
         public var writeBlockedReason: String?
+        /// 读取成功后自动生成的备份（写前快照）。
+        public var backup: VehicleBackup?
     }
 
     private let transport: BFGTransport
     private let credentials: PairingCredentialStore
     private let diag: DiagnosticRecorder
+    private let backups: VehicleBackupStore
 
-    public init(transport: BFGTransport, credentials: PairingCredentialStore, diag: DiagnosticRecorder? = nil) {
+    public init(transport: BFGTransport,
+                credentials: PairingCredentialStore,
+                diag: DiagnosticRecorder? = nil,
+                backups: VehicleBackupStore? = nil) {
         self.transport = transport
         self.credentials = credentials
         self.diag = diag ?? DiagnosticRecorder()
+        self.backups = backups ?? InMemoryBackupStore()
     }
 
     // MARK: - 配对
@@ -215,7 +224,11 @@ public final class BFGClient {
     /// 执行一个完整操作：读 profile/SOC/容量/版本，必要时写入。
     ///
     /// 前置条件：已经 pair 或 resumeSession 过。
-    public func execute(operation: Operation, deviceKey sn: String) async throws -> Result {
+    ///
+    /// - Parameter saveBackup: 是否把这次读到的值存为「原车参数备份」。
+    ///   只有用户主动「读取」时才为 true。内部探测（写入前、恢复前）必须为 false，
+    ///   否则会用写后的值覆盖真正的原始备份。
+    public func execute(operation: Operation, deviceKey sn: String, saveBackup: Bool = true) async throws -> Result {
         var result = Result()
         result.serial = sn
 
@@ -240,7 +253,9 @@ public final class BFGClient {
         result.dashboardVersion = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x1A, dataLen: 2)
         result.meterVersion = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x3D, dataLen: 2)
         result.centreVersion = try await readRegisterOrNil(dst: NinebotFrame.Port.centre, index: 0x02, dataLen: 2)
-        diag.log("版本：仪表=0x\(String(result.dashboardVersion, radix:16)) 计量=0x\(String(result.meterVersion, radix:16)) 中控=0x\(String(result.centreVersion, radix:16))")
+        // 彩屏仪表版本（0xD1）与计量模块版本（0x3D）是不同的固件，写入白名单要分别核对。
+        result.colorDisplayVersion = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0xD1, dataLen: 2)
+        diag.log("版本：仪表=0x\(String(result.dashboardVersion, radix:16)) 彩屏=0x\(String(result.colorDisplayVersion, radix:16)) 计量=0x\(String(result.meterVersion, radix:16)) 中控=0x\(String(result.centreVersion, radix:16))")
 
         result.energyWh = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x1E, dataLen: 2)
         result.remainingMah = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x44, dataLen: 2)
@@ -266,6 +281,50 @@ public final class BFGClient {
         result.decision = decision
         diag.log("通信模式 = \(decision.mode.label)，可写 = \(decision.writeSupported)")
 
+        // ---- 写前快照：只要这次读到真实原值，就先存下来 ----
+        // 必须在任何写操作之前完成，这样即使写入中途失败/断连，
+        // 原车参数也已经在本地，随时可以恢复。
+        let snapshot = VehicleBackup(
+            serial: sn,
+            profile: result.profile,
+            disConfigRaw: result.disConfigRaw,
+            soc: result.soc,
+            capacity: result.capacity,
+            dashboardVersion: result.dashboardVersion,
+            meterVersion: result.meterVersion,
+            centreVersion: result.centreVersion,
+            colorDisplayVersion: result.colorDisplayVersion
+        )
+        result.backup = snapshot
+        if snapshot.isRestorable && saveBackup {
+            backups.save(snapshot)
+            diag.log("已保存原车参数备份：\(snapshot.summary)")
+        } else if !snapshot.isRestorable {
+            diag.log("原车参数不完整，未保存备份：\(snapshot.notRestorableReason ?? "未知原因")")
+        }
+
+        // 写入前强制要求有可恢复的备份：没有备份就不允许写。
+        //
+        // 两种来源：
+        // - 正常写入：用本次读到的快照（写前原值）
+        // - 恢复流程（saveBackup=false）：当前值可能已被写坏，必须用**已存的原始备份**判断
+        if operation != .readOnly {
+            let usableBackup: VehicleBackup?
+            if saveBackup {
+                usableBackup = snapshot.isRestorable ? snapshot : nil
+            } else {
+                usableBackup = backups.load(serial: sn).flatMap { $0.isRestorable ? $0 : nil }
+            }
+            guard let usable = usableBackup else {
+                let why = saveBackup
+                    ? (snapshot.notRestorableReason ?? "未读到完整的原车参数")
+                    : "本地没有可恢复的原车备份，请先完整读取一次"
+                diag.log("拒绝写入：没有可恢复的备份（\(why)）")
+                throw BFGError.writeBlocked("没有可恢复的原车参数备份，已拒绝写入。\n\(why)\n请先「读取电量参数」建立备份。")
+            }
+            diag.log("写入前备份就绪：\(usable.summary)")
+        }
+
         // 写入（只读序列号、通信不可写、仪表固件不符都会 fail closed）
         switch operation {
         case .readOnly:
@@ -275,8 +334,13 @@ public final class BFGClient {
             try guardWritable(result: result, sn: sn)
             try await writeRegister(dst: NinebotFrame.Port.bfg, index: 0x00, value: targetByte)
             result.writeCommandSent = true
-            diag.log("写入 Profile = 0x\(String(target, radix: 16)) 命令已发送，开始回读核验")
-            // 写入后回读核验：最多 3 次，profile 匹配即通过。
+            diag.log("写入 Profile = 0x\(String(target, radix: 16)) 命令已发送")
+
+            // 对齐 Android：写入后等 2.4 秒再回读，给车端保存时间。
+            // 立刻回读几乎必然读到旧值，会造成「写入失败」的假象。
+            try await Task.sleep(nanoseconds: 2_400_000_000)
+
+            // 回读核验：最多 4 次，每次间隔 1 秒（与 Android MAX_PROFILE_VERIFY_ATTEMPTS 一致）。
             var reads = 0
             while true {
                 reads += 1
@@ -285,8 +349,8 @@ public final class BFGClient {
                 let match = PostWriteCheckPolicy.targetMatches(
                     actualProfile: actual, expectedProfile: target,
                     actualDisRaw: -1, expectedDisRaw: -1)
-                // 余量寄存器 0x44 写入后需重新读取：SOC>0 但余量 0 说明车端容量还没刷新。
-                let remaining = try? await readRegister(dst: NinebotFrame.Port.bfg, index: 0x44, dataLen: 2)
+                // 余量寄存器 0x44 在**仪表**上，不是 BFG。写错端口会一直读不到。
+                let remaining = try? await readRegister(dst: NinebotFrame.Port.dashboard, index: 0x44, dataLen: 2)
                 if let remaining = remaining { result.remainingMah = remaining }
                 let pending = PostWriteCheckPolicy.capacityPending(soc: result.soc, remainingCapacityRaw: remaining ?? -1)
                 diag.log("核验第 \(reads) 次：actual Profile=0x\(String(actual, radix: 16))，匹配=\(match)，容量待刷新=\(pending)")
@@ -303,21 +367,28 @@ public final class BFGClient {
                     diag.log("写入核验未通过：目标未生效")
                     throw BFGError.invalidFrame("写入后回读核验失败：车辆实际 Profile=0x\(String(actual, radix: 16))，期望 0x\(String(target, radix: 16))")
                 }
-                try await Task.sleep(nanoseconds: 800_000_000) // 等 0.8s 再读
+                try await Task.sleep(nanoseconds: 1_000_000_000)
             }
         case .writeDisVoltage(let voltage):
             try guardWritable(result: result, sn: sn)
             guard DashboardWritePolicy.allows(dashboard: result.dashboardVersion,
-                                              colorDisplay: result.meterVersion,
+                                              colorDisplay: result.colorDisplayVersion,
                                               centre: result.centreVersion,
                                               meter: result.meterVersion) else {
                 result.writeBlockedReason = DashboardWritePolicy.blockedMessage
                 throw BFGError.writeBlocked(DashboardWritePolicy.blockedMessage)
             }
             let targetRaw = try DisVoltageConfig.target(currentRaw: result.disConfigRaw, voltage: voltage)
+            if DisVoltageConfig.requiresExtraWarning(currentRaw: result.disConfigRaw, targetRaw: targetRaw) {
+                diag.log("注意：本次电压切换的配置值不在已验证范围内（当前=0x\(String(result.disConfigRaw, radix: 16)) 目标=0x\(String(targetRaw, radix: 16))）")
+            }
             try await writeRegister(dst: NinebotFrame.Port.dashboard, index: 0x92, value: UInt8(targetRaw))
             result.writeCommandSent = true
-            diag.log("写入 DIS 0x92 = 0x\(String(targetRaw, radix: 16)) 命令已发送，开始回读核验")
+            diag.log("写入 DIS 0x92 = 0x\(String(targetRaw, radix: 16)) 命令已发送")
+
+            // 对齐 Android：仪表写入后等 2.2 秒再回读。
+            try await Task.sleep(nanoseconds: 2_200_000_000)
+
             var reads = 0
             while true {
                 reads += 1
@@ -341,10 +412,125 @@ public final class BFGClient {
                     diag.log("写入核验未通过：目标未生效")
                     throw BFGError.invalidFrame("写入后回读核验失败：车辆实际 DIS=0x\(String(actual, radix: 16))，期望 0x\(String(targetRaw, radix: 16))")
                 }
-                try await Task.sleep(nanoseconds: 800_000_000)
+                try await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
 
+        return result
+    }
+
+    // MARK: - 备份 / 恢复
+
+    /// 读取指定车的原车参数备份。
+    public func loadBackup(serial: String) -> VehicleBackup? {
+        backups.load(serial: serial)
+    }
+
+    /// 把所有已备份的车列出来。
+    public func backedUpSerials() -> [String] {
+        backups.allSerials()
+    }
+
+    /// 用备份把车恢复成写入前的状态。
+    ///
+    /// 流程：
+    /// 1. 校验备份可恢复（Profile / DIS 都能识别）
+    /// 2. 先读一次车端当前值，和备份对比，给出「要不要恢复」的判断
+    /// 3. 按需写回 Profile 与 DIS 0x92
+    /// 4. 每写一项都回读核验
+    ///
+    /// 恢复只写**原始字节**，不做任何推断 —— 备份里是什么就写回什么。
+    @discardableResult
+    public func restore(from backup: VehicleBackup) async throws -> Result {
+        guard backup.isRestorable else {
+            throw BFGError.invalidArgument("这份备份无法用于恢复：\(backup.notRestorableReason ?? "未知原因")")
+        }
+        let sn = backup.serial
+        diag.log("开始恢复原车参数：\(backup.summary)")
+
+        // 先读当前状态，避免盲目写入（不覆盖原车备份）
+        var result = try await execute(operation: .readOnly, deviceKey: sn, saveBackup: false)
+        diag.log("当前：Profile=0x\(String(result.profile, radix: 16)) DIS=0x\(String(result.disConfigRaw, radix: 16))")
+
+        let profileDiff = result.profile != backup.profile
+        let disDiff = result.disConfigRaw != backup.disConfigRaw
+        if !profileDiff && !disDiff {
+            diag.log("当前参数与备份一致，无需恢复")
+            result.verified = true
+            return result
+        }
+
+        // 恢复 Profile
+        if profileDiff {
+            try guardWritable(result: result, sn: sn)
+            diag.log("恢复 Profile：0x\(String(result.profile, radix: 16)) → 0x\(String(backup.profile, radix: 16))")
+            // saveBackup: false —— 绝不能把恢复后的值覆盖原车备份
+            result = try await execute(operation: .writeProfile(UInt8(backup.profile)), deviceKey: sn, saveBackup: false)
+            if !result.verified {
+                throw BFGError.invalidFrame("Profile 恢复后回读核验未通过")
+            }
+        }
+
+        // 恢复 DIS 配置
+        if disDiff {
+            try guardWritable(result: result, sn: sn)
+            diag.log("恢复 DIS 0x92：0x\(String(result.disConfigRaw, radix: 16)) → 0x\(String(backup.disConfigRaw, radix: 16))")
+            result = try await writeDisRaw(UInt8(backup.disConfigRaw), sn: sn)
+            if !result.verified {
+                throw BFGError.invalidFrame("仪表配置恢复后回读核验未通过")
+            }
+        }
+
+        diag.log("原车参数已恢复：\(backup.summary)")
+        return result
+    }
+
+    /// 把 DIS 0x92 写回指定的**原始字节**（恢复用，不做电压换算）。
+    ///
+    /// 与 `writeDisVoltage` 的区别：那个是按电压档位换算，这个是完全按原值写回，
+    /// 保留高半字节，避免把车写成和原厂不一致的配置。
+    @discardableResult
+    public func writeDisRaw(_ raw: UInt8, sn: String) async throws -> Result {
+        var result = try await execute(operation: .readOnly, deviceKey: sn, saveBackup: false)
+        let targetRaw = Int(raw)
+        guard DisVoltageConfig.nominalVoltage(targetRaw) > 0 else {
+            throw BFGError.invalidArgument("目标值 0x\(String(targetRaw, radix: 16)) 无法识别电压档，拒绝写入")
+        }
+        try guardWritable(result: result, sn: sn)
+        guard DashboardWritePolicy.allows(dashboard: result.dashboardVersion,
+                                          colorDisplay: result.colorDisplayVersion,
+                                          centre: result.centreVersion,
+                                          meter: result.meterVersion) else {
+            result.writeBlockedReason = DashboardWritePolicy.blockedMessage
+            throw BFGError.writeBlocked(DashboardWritePolicy.blockedMessage)
+        }
+
+        try await writeRegister(dst: NinebotFrame.Port.dashboard, index: 0x92, value: raw)
+        result.writeCommandSent = true
+        diag.log("写入 DIS 0x92 = 0x\(String(targetRaw, radix: 16))（按原值恢复）")
+        try await Task.sleep(nanoseconds: 2_200_000_000)
+
+        var reads = 0
+        while true {
+            reads += 1
+            let actual = try await readRegister(dst: NinebotFrame.Port.dashboard, index: 0x92, dataLen: 1)
+            result.disConfigRaw = actual
+            result.nominalVoltage = DisVoltageConfig.nominalVoltage(actual)
+            let match = (actual == targetRaw)
+            diag.log("恢复核验第 \(reads) 次：actual DIS=0x\(String(actual, radix: 16))，匹配=\(match)")
+            if match {
+                result.verified = true
+                result.verifyReads = reads
+                result.writeAckSeen = true
+                break
+            }
+            if !PostWriteCheckPolicy.shouldRetry(readsCompleted: reads, targetMatches: match, capacityPending: false) {
+                result.verified = false
+                result.verifyReads = reads
+                throw BFGError.invalidFrame("恢复后回读核验失败：实际 0x\(String(actual, radix: 16))，期望 0x\(String(targetRaw, radix: 16))")
+            }
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+        }
         return result
     }
 
