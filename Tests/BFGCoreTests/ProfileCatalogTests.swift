@@ -116,4 +116,40 @@ final class ProfileCatalogTests: XCTestCase {
         // 48V 下 26Ah 不存在
         XCTAssertEqual(BfgProfileCatalog.index(forCapacity: 26000, voltage: 48), -1)
     }
+
+    // MARK: - 容量硬上限（协议限制）
+
+    /// Profile 容量只有 4 位，表里最大 55Ah。大容量在协议里没有编码位。
+    func testCapacityHardLimit() {
+        XCTAssertEqual(BfgProfileCatalog.maxSupportedCapacity, 55000)
+        for ah in [80, 88, 100, 120, 150, 175] {
+            let mah = ah * 1000
+            XCTAssertFalse(BfgProfileCatalog.isWritableCapacity(mah),
+                           "\(ah)Ah 不应被认为可写（协议里没有这个编码）")
+            for voltage in [72, 60, 48] {
+                XCTAssertEqual(BfgProfileCatalog.index(forCapacity: mah, voltage: voltage), -1)
+            }
+        }
+    }
+
+    /// 固件表内的容量都可写。
+    func testAllTableCapacitiesAreWritable() {
+        for voltage in [72, 60, 48] {
+            for cap in BfgProfileCatalog.capacities(forVoltage: voltage) {
+                XCTAssertTrue(BfgProfileCatalog.isWritableCapacity(cap), "\(cap)mAh 应可写")
+            }
+        }
+    }
+
+    /// 只改电压码时容量 index 必须原样保留（用于按仪表校正电压）。
+    func testVoltageOnlyCorrectionKeepsCapacityIndex() {
+        // 实车：Profile=0x51（index=5 → 60V），仪表 48V，需校正为 0x52
+        let index = (0x51 >> 4) & 0x0F
+        XCTAssertEqual(index, 5)
+        let corrected = BfgProfileCatalog.profile(capacityIndex: index, voltage: 48)
+        XCTAssertEqual(corrected, 0x52)
+        XCTAssertEqual(BfgProfileCatalog.nominalVoltage(corrected), 48)
+        // 48V 下 index=5 是 24.5Ah 例外，容量档确实保住了 index
+        XCTAssertEqual(BfgProfileCatalog.expectedCore(corrected), 24500)
+    }
 }
