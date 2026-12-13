@@ -103,7 +103,7 @@ final class SimulatorEndToEndTests: XCTestCase {
         XCTAssertEqual(sn, "NB1234567890AB")
 
         // 用凭据恢复会话（免按键重连）
-        try await client.resumeSession(deviceKey: sn)
+        try await client.resumeSession(deviceKey: sn, deviceName: sim.name)
         let result = try await client.execute(operation: .readOnly, deviceKey: sn)
         XCTAssertEqual(result.soc, 85)
     }
