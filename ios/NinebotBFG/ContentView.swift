@@ -81,9 +81,13 @@ struct ContentView: View {
                             LabeledContent("仪表配置 0x92", value: "0x\(String(format: "%02X", r.disConfigRaw))")
                             LabeledContent("计量模块电压", value: gaugeVoltage > 0 ? "\(gaugeVoltage) V" : "无法识别")
                             LabeledContent("Profile", value: "0x\(String(format: "%02X", r.profile))")
-                            LabeledContent("计量模块容量档", value: BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(r.profile)))
+                            LabeledContent("Profile 容量档", value: BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(r.profile)))
                             LabeledContent("SOC", value: "\(r.soc)%")
-                            LabeledContent("电池实测满容量 0x1C", value: "\(r.capacity) mAh（\(BfgProfileCatalog.capacityText(r.capacity))）")
+                            // 0x1C 是**剩余容量**，不是满容量。用它和 SOC 可以反推实际满容量。
+                            LabeledContent("剩余容量 0x1C", value: "\(r.capacity) mAh（\(BfgProfileCatalog.capacityText(r.capacity))）")
+                            if let full = inferredFullCapacity(soc: r.soc, remaining: r.capacity) {
+                                LabeledContent("反推实际满容量", value: "约 \(BfgProfileCatalog.capacityText(full))")
+                            }
 
                             if meterVoltage > 0, gaugeVoltage > 0, meterVoltage != gaugeVoltage {
                                 VStack(alignment: .leading, spacing: 6) {
@@ -96,6 +100,15 @@ struct ContentView: View {
                                     .disabled(busy || sn.isEmpty)
                                     .font(.footnote)
                                 }
+                            }
+
+                            // 实际容量超出固件表时，说清楚「只能改电压，不能改容量」。
+                            if let full = inferredFullCapacity(soc: r.soc, remaining: r.capacity),
+                               !BfgProfileCatalog.isWritableCapacity(full) {
+                                Text("反推的实际满容量约 \(BfgProfileCatalog.capacityText(full))，超出固件 Profile 表（最大 \(BfgProfileCatalog.capacityText(BfgProfileCatalog.maxSupportedCapacity))）。"
+                                    + "容量档无法按真实容量写入，建议只校正电压、不动容量。")
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
                             }
                         }
                     }
@@ -232,7 +245,7 @@ struct ContentView: View {
             // 容量上限必须说清楚：Profile 只有 4 位容量码，物理上写不进大容量。
             Text("容量上限：Profile 的容量只有 4 位（16 档），固件表最大 \(BfgProfileCatalog.capacityText(BfgProfileCatalog.maxSupportedCapacity))。"
                 + "80、88、100、120、150、175 Ah 在协议里没有对应编码，无法写入。"
-                + "若你的电池标称容量更大，请选择实际可用的最近档位，或以电池实测满容量 0x1C 为准。")
+                + "若电池标称容量更大，容量档无法按真实值配置 —— 这种车应以「只校正电压」为主。")
                 .font(.footnote)
                 .foregroundColor(.secondary)
         }
@@ -534,8 +547,14 @@ struct ContentView: View {
                 selectedCapacityMah = configured
             }
             logger.info("当前车辆：仪表=\(authoritative)V，计量 Profile=0x\(String(format: "%02X", r.profile))"
-                + "（\(gaugeV)V / \(BfgProfileCatalog.capacityText(configured))），"
-                + "电池实测满容量=\(r.capacity)mAh（\(BfgProfileCatalog.capacityText(r.capacity))）")
+                + "（\(gaugeV)V / 档位\(BfgProfileCatalog.capacityText(configured))），"
+                + "剩余容量 0x1C=\(r.capacity)mAh（\(BfgProfileCatalog.capacityText(r.capacity))），SOC=\(r.soc)%")
+            if let full = inferredFullCapacity(soc: r.soc, remaining: r.capacity) {
+                logger.info("反推实际满容量约 \(BfgProfileCatalog.capacityText(full))"
+                    + (BfgProfileCatalog.isWritableCapacity(full)
+                       ? "（在固件表内，可写入）"
+                       : "（超出固件表上限 \(BfgProfileCatalog.capacityText(BfgProfileCatalog.maxSupportedCapacity))，容量档不可按真实值写入）"))
+            }
         } catch {
             status = "读取失败"
             logger.error("读取失败：\(error)")
@@ -600,6 +619,22 @@ struct ContentView: View {
             status = "校正失败"
             logger.error("校正失败：\(error)")
         }
+    }
+
+    /// 由「剩余容量 0x1C」和「SOC」反推实际满容量（mAh）。
+    ///
+    /// 公式：满容量 = 剩余容量 ÷ (SOC / 100)
+    ///
+    /// 注意 0x1C 是**剩余容量**，不是满容量 —— 这一点曾经搞错过。
+    /// 例：剩余 65500mAh、SOC 81% → 满容量约 80864mAh ≈ 80.9Ah，与 80Ah 标称吻合。
+    ///
+    /// SOC 为 0 或剩余容量无效时返回 nil（无法反推）。
+    private func inferredFullCapacity(soc: Int, remaining: Int) -> Int? {
+        guard soc > 0, soc <= 100, remaining > 0 else { return nil }
+        let full = Double(remaining) * 100.0 / Double(soc)
+        guard full.isFinite, full > 0, full <= 500_000 else { return nil }
+        // 按 100mAh 取整，避免显示 80864 这种过精确的数字
+        return Int((full / 100.0).rounded()) * 100
     }
 
     /// 当前选择的 profile 字节（不在表里则抛错）。
