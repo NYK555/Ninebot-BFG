@@ -28,14 +28,27 @@ import Foundation
 /// 65500 / 80000 = 0.81875   ← 同一个系数
 /// ```
 ///
-/// **后果**：仪表把 `0x44`（按 50.81V 折算的剩余容量）当真实容量算续航，
-/// 于是续航等比偏低同样的比例。实测仪表 87km、九号 App 72.4km，
-/// 比值 `72.4/87 = 0.8322`，与系数 `0.8187` 量级一致
-/// （剩余 1.6% 差异来自两边能耗模型不同）。
+/// **结论：计量模块自洽且准确，能量守恒。**
 ///
-/// **所以**：续航不准的根因是**电压体系失配**，不是 16 位溢出。
-/// 这也意味着「把计量模块电压档改对」理论上能修正它 —— 但协议只有 48/60/72V
-/// 三档，41.6V 没有对应档位，只能取最接近的 48V。
+/// 容量被放大 1.221 倍，参考电压也被放大 1.221 倍，两者恰好抵消：
+/// ```
+/// 53055 mAh（放大后剩余容量）× 50.81V（放大后参考电压）= 2695.7 Wh
+/// 64800 mAh（真实剩余容量）  × 41.60V（真实标称电压）  = 2695.7 Wh
+/// ```
+/// 所以计量模块算出的续航（实车 87km）是**准确的**。
+///
+/// **真正出偏差的是九号 App（实车 72.4km，偏低约 18%）**，
+/// 因为它只套用了放大后的容量、却用真实电压：
+/// ```
+/// 53055 mAh × 41.60V = 2207 Wh  = 真实能量的 81.9%
+/// 87 × 0.8187 = 71.2 km ≈ App 的 72.4 km
+/// ```
+/// 隐含能耗对比：仪表 3.10 kWh/100km（合理）vs App 3.72 kWh/100km（偏高 18%）。
+///
+/// **所以**：不是「续航偏低」，而是「两套电压基准被混用」。
+/// 计量模块内部用同一套基准（自洽），App 跨了基准（不自洽）。
+/// 这也意味着「把计量模块电压档改对」不会改善续航 —— 协议只有 48/60/72V
+/// 三档，41.6V 没有对应档位，48V 已是最近选择。
 public enum CapacityBasisMismatch {
     /// 16 位寄存器上限（mAh）。
     public static let maxRegisterValue = 65535
@@ -69,7 +82,10 @@ public enum CapacityBasisMismatch {
         return Double(registerFull) / Double(realCapacity)
     }
 
-    /// 容量显示偏差百分比。负值表示显示偏低。实车 −18.125%。
+    /// 换算偏差百分比。负值表示换算后比真实值小。实车 −18.125%。
+    ///
+    /// 注意：这只是**容量数字**的差异，不代表续航差异 ——
+    /// 容量偏小时参考电压同时偏大，两者相乘后能量守恒，续航是准的。
     public static func deviationPercent(registerFull: Int, realCapacity: Int) -> Double? {
         guard let k = basisRatio(registerFull: registerFull, realCapacity: realCapacity) else { return nil }
         return (k - 1.0) * 100.0
@@ -117,7 +133,7 @@ public enum CapacityBasisMismatch {
         guard abs(dev) > 1.0 else { return nil }
 
         var s = "计量模块满容量 \(registerFull)mAh，电池真实满容量 \(realCapacity)mAh，"
-        s += "显示偏低约 \(String(format: "%.1f", abs(dev)))%。"
+        s += "换算后比真实值小 \(String(format: "%.1f", abs(dev)))%。"
 
         if let ref = referenceVoltage, ref > 0,
            let vReal = inferRealNominalVoltage(registerFull: registerFull,
@@ -132,6 +148,8 @@ public enum CapacityBasisMismatch {
                 s += "而电池实际标称约 \(String(format: "%.1f", vReal))V。"
             }
             s += "这是电压体系失配，不是寄存器溢出。"
+            s += "容量数字偏小、参考电压偏大，两者相乘后能量守恒，所以计量模块的续航是准的；"
+            s += "若其他 App 用这个偏小的容量配真实电压，续航才会偏低。"
         } else {
             s += "疑似电压基准与电池体系不匹配。"
         }
