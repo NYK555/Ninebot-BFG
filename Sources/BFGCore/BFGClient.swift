@@ -244,7 +244,14 @@ public final class BFGClient {
         diag.log("SOC = \(result.soc)")
 
         result.capacity = try await readRegister(dst: NinebotFrame.Port.bfg, index: 0x1C, dataLen: 2)
-        diag.log("容量 0x1C = \(result.capacity)")
+        // 0x1C 是**剩余容量**，不是满容量。
+        diag.log("剩余容量 0x1C = \(result.capacity)mAh，SOC = \(result.soc)%")
+        if let full = Self.inferredFullCapacity(soc: result.soc, remainingMah: result.capacity) {
+            diag.log("反推实际满容量 ≈ \(full)mAh"
+                + (BfgProfileCatalog.isWritableCapacity(full)
+                   ? "（在固件表内）"
+                   : "（超出固件表上限 \(BfgProfileCatalog.maxSupportedCapacity)mAh，容量档无法按真实值写入）"))
+        }
 
         result.disConfigRaw = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x92, dataLen: 1)
         result.nominalVoltage = result.disConfigRaw > 0 ? DisVoltageConfig.nominalVoltage(result.disConfigRaw) : -1
@@ -425,6 +432,24 @@ public final class BFGClient {
         }
 
         return result
+    }
+
+    // MARK: - 容量反推
+
+    /// 由「剩余容量 0x1C」和「SOC」反推实际满容量（mAh）。
+    ///
+    /// 公式：满容量 = 剩余容量 ÷ (SOC / 100)
+    ///
+    /// 注意 0x1C 是**剩余容量**，不是满容量 —— 这一点曾经搞错过，
+    /// 导致误判「65500mAh 接近寄存器上限」。实际上剩余 65500mAh + SOC 81%
+    /// 反推满容量约 80.9Ah，与 80Ah 标称吻合，完全正常。
+    ///
+    /// SOC 为 0 或剩余容量无效时返回 nil。
+    public static func inferredFullCapacity(soc: Int, remainingMah: Int) -> Int? {
+        guard soc > 0, soc <= 100, remainingMah > 0 else { return nil }
+        let full = Double(remainingMah) * 100.0 / Double(soc)
+        guard full.isFinite, full > 0, full <= 500_000 else { return nil }
+        return Int((full / 100.0).rounded()) * 100
     }
 
     // MARK: - 备份 / 恢复
