@@ -38,6 +38,11 @@ public final class BFGClient {
         public var writeBlockedReason: String?
         /// 读取成功后自动生成的备份（写前快照）。
         public var backup: VehicleBackup?
+        /// 诊断读取的原始值（只读，不参与任何写入判断）。
+        ///
+        /// 键为 `"模块:寄存器"`，例如 `"DIS:0x92"`。用于核实「仪表是否用 2 字节
+        /// 存容量档」这类假设 —— 这些读取永远不参与写入决策。
+        public var diagnostics: [String: Int] = [:]
     }
 
     private let transport: BFGTransport
@@ -267,6 +272,9 @@ public final class BFGClient {
         result.energyWh = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x1E, dataLen: 2)
         result.remainingMah = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x44, dataLen: 2)
 
+        // 诊断读取：全部只读，失败只记日志，不参与任何写入判断。
+        result.diagnostics = await runDiagnostics(currentSoc: result.soc)
+
         // 常规容量不合理时做兼容性扫描
         if CapacityCompatibilityResolver.isPlausible(result.capacity) {
             result.scannedCapacity = result.capacity
@@ -434,6 +442,48 @@ public final class BFGClient {
         return result
     }
 
+    /// 诊断读取：核实「仪表是否用 2 字节存容量/电压档」这类假设。
+    ///
+    /// 全部**只读**，任何一项失败都只记日志，绝不影响主流程和写入判断。
+    ///
+    /// 背景：第三方网页版工具（`xiaoxun007/ninebotcal`）把 `DIS 0x92` 读成 2 字节，
+    /// 并额外读 `0xB1`（电压）和 `0xB5`（仪表 SOC）。这些寄存器官方文档里没有
+    /// 直接对应项，所以必须实测确认，不能凭猜测改写入逻辑。
+    private func runDiagnostics(currentSoc: Int) async -> [String: Int] {
+        var out: [String: Int] = [:]
+
+        // 0x92 按 2 字节读：若高字节非零，说明这个配置项实际是 16 位。
+        if let wide = try? await readRegister(dst: NinebotFrame.Port.dashboard, index: 0x92, dataLen: 2, timeoutSeconds: 2.5) {
+            out["DIS:0x92x2"] = wide
+            let low = wide & 0xFF
+            let high = (wide >> 8) & 0xFF
+            diag.log("诊断 DIS 0x92（2字节）= 0x\(String(format: "%04X", wide))"
+                + "（低=0x\(String(format: "%02X", low)) 高=0x\(String(format: "%02X", high))）"
+                + (high == 0 ? "，高字节为 0，按 1 字节处理即可" : "，高字节非零，可能是 16 位配置项"))
+        } else {
+            diag.log("诊断 DIS 0x92（2字节）读取失败，忽略")
+        }
+
+        // 0xB1 疑似电池电压（第三方工具标注为 voltage）
+        if let v = try? await readRegister(dst: NinebotFrame.Port.dashboard, index: 0xB1, dataLen: 2, timeoutSeconds: 2.5) {
+            out["DIS:0xB1"] = v
+            // 常见编码是 0.1V 单位；仅做提示，不做判断
+            diag.log("诊断 DIS 0xB1 = \(v)（若为 0.1V 单位则 ≈ \(String(format: "%.1f", Double(v) / 10.0))V）")
+        } else {
+            diag.log("诊断 DIS 0xB1 读取失败，忽略")
+        }
+
+        // 0xB5 疑似仪表侧 SOC（第三方工具标注为 DIS SOC）
+        if let s = try? await readRegister(dst: NinebotFrame.Port.dashboard, index: 0xB5, dataLen: 2, timeoutSeconds: 2.5) {
+            out["DIS:0xB5"] = s
+            diag.log("诊断 DIS 0xB5 = \(s)" + (s == currentSoc ? "（与 BFG SOC 一致）" : "（与 BFG SOC=\(currentSoc) 不同）"))
+        } else {
+            diag.log("诊断 DIS 0xB5 读取失败，忽略")
+        }
+
+        return out
+    }
+
     // MARK: - 容量反推
 
     /// 由「剩余容量 0x1C」和「SOC」反推实际满容量（mAh）。
@@ -595,9 +645,13 @@ public final class BFGClient {
     /// 对齐 Android：车端可能先推送无关帧（旧回执、其他模块的主动上报），
     /// 遇到不匹配的帧要**忽略并继续等**，而不是直接失败。
     /// 只有整体超时才算无回复。
-    private func readRegister(dst: UInt8, index: UInt8, dataLen: Int) async throws -> Int {
+    ///
+    /// - Parameter timeoutSeconds: 整体超时。诊断读取会传更短的值，
+    ///   避免车端不支持的寄存器把读取流程拖长。
+    private func readRegister(dst: UInt8, index: UInt8, dataLen: Int,
+                              timeoutSeconds: TimeInterval = 6) async throws -> Int {
         let plain = NinebotFrame.readRequest(src: NinebotFrame.Port.phone, dst: dst, index: index, dataLen: dataLen)
-        let deadline = Date().addingTimeInterval(6)
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
         var attempt = 0
 
         while Date() < deadline {
