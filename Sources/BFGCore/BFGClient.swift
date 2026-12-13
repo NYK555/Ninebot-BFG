@@ -52,20 +52,22 @@ public final class BFGClient {
     ///
     /// 1. PRE_COMM（initialKey 加密）→ 应答含 authParam16 + SN14
     /// 2. 现场生成 32 字节密钥；用 (password[0..16], authParam) 建立会话
-    /// 3. 发 3 次 AUTH 探测（encryptSn），间隔 510ms（官方流程如此）
-    /// 4. 改用蓝牙名派生密钥（establishNameSession）发 SET_PWD（32 字节密钥）
-    /// 5. 等车端按键确认（最长 60 秒）→ 应答 status=1 表示确认
+    /// 3. 计数器归 2，发 3 次 AUTH 探测，每次间隔 510ms，**不等回复、收到的帧全部丢弃**
+    /// 4. 再等 510ms，切到蓝牙名派生密钥，发 SET_PWD（32 字节密钥）
+    /// 5. 只等车端推送（60 秒）：status=0 继续等按键，status=1 表示确认
     /// 6. 用新凭据重新建立会话 + AUTH 验证
     ///
     /// 返回车辆 SN（14 位）。
     @discardableResult
     public func pair(deviceName: String) async throws -> String {
         transport.configure(deviceName: deviceName)
+        // 无论成功失败，退出时都解除丢弃模式（避免污染后续会话）
+        defer { transport.setDiscardIncoming(false) }
         diag.log("开始配对，蓝牙名 = \(deviceName)")
 
         // 1. PRE_COMM：取 authParam + SN
         guard let preCommPlain = try await transport.sendPreComm(NinebotFrame.preComm) else {
-            throw BFGError.invalidFrame("PRE_COMM 无回复")
+            throw BFGError.invalidFrame("PRE_COMM 无回复；请唤醒车辆后重试")
         }
         let (authParam, serialBytes) = try parsePreComm(preCommPlain)
         let sn = String(bytes: serialBytes, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -78,44 +80,69 @@ public final class BFGClient {
         let pwd32 = Self.randomBytes(32)
         let pwd16 = Array(pwd32.prefix(16))
         try transport.establishSession(password16: pwd16, authParam16: authParam)
+        transport.resetSessionCounter(2)
         diag.log("已用现场密钥建立会话")
 
-        // 3. 三次 AUTH 探测（官方流程如此，车端才会接受后续 SET_PWD）
+        // 3. 三次 AUTH 探测：原版发完立刻排下一个（间隔 510ms），不等回复；
+        //    探测期间收到的任何帧都丢弃（原版 WAIT_PAIR_AUTH_RETRIES 直接 return）。
         let authPlain = NinebotFrame.authHeader + serialBytes
+        transport.setDiscardIncoming(true)
+
         for attempt in 0..<3 {
-            if attempt > 0 {
-                try await Task.sleep(nanoseconds: 510_000_000)
-            }
-            // 探测阶段车端不回应答，忽略返回值
-            _ = try? await transport.sendSession(authPlain, timeoutSeconds: 2)
+            try transport.sendSessionFireAndForget(authPlain)
             diag.log("AUTH 探测 \(attempt + 1)/3 已发送")
+            try await Task.sleep(nanoseconds: 510_000_000)
         }
 
         // 4. 切到蓝牙名派生密钥，发 SET_PWD
+        //
+        // 注意顺序：先解除丢弃，再发 SET_PWD。车端收到 SET_PWD 会立刻推送
+        // status=0（等你按键），若此时仍在丢弃模式，这一帧会被吃掉，
+        // 之后就没有推送可等了。
+        // 探测阶段的迟到回包由下面的等待循环按「MAC 失败 / 非 SET_PWD」过滤掉。
+        transport.setDiscardIncoming(false)
         try transport.establishNameSession(authParam16: authParam)
         let setPwdPlain = NinebotFrame.setPwdHeader + pwd32
-        diag.log("SET_PWD 已发送，等待车端按键确认（60 秒内）")
+        try transport.sendSessionFireAndForget(setPwdPlain)
+        diag.log("配对请求已发出；请在车辆上按键确认（60 秒内）")
 
-        // 5. 等车端按键确认
-        let confirmReply = try await transport.sendSession(setPwdPlain, timeoutSeconds: 60)
-        guard let confirmReply = confirmReply else {
-            throw BFGError.invalidFrame("配对确认超时；请唤醒车辆后重试")
-        }
-        guard NinebotFrame.isFrame(confirmReply, src: NinebotFrame.Port.bleBoard, dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.setPwd) else {
-            throw BFGError.invalidFrame("车辆返回了无法识别的配对状态")
-        }
-        guard confirmReply.count >= 7 else {
-            throw BFGError.invalidFrame("配对应答过短")
-        }
-        if confirmReply[6] == 0 {
-            // 车端还没按键，继续等一次
-            diag.log("车端尚未确认，继续等待按键…")
-            guard let second = try await transport.sendSession(setPwdPlain, timeoutSeconds: 60), second.count >= 7 else {
-                throw BFGError.invalidFrame("配对确认超时；请唤醒车辆后重试")
+        // 5. 只等车端推送，绝不重发（重发会打乱车端状态机）
+        let deadline = Date().addingTimeInterval(60)
+        var confirmed = false
+        while Date() < deadline {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            let reply: [UInt8]?
+            do {
+                reply = try await transport.awaitNotify(timeoutSeconds: remaining)
+            } catch {
+                // 迟到的探测回包用旧密钥解不开，MAC 会失败；忽略并继续等真正的确认。
+                diag.log("收到无法解密的帧（多半是探测迟到回包），继续等待按键")
+                continue
             }
-            guard second[6] == 1 else { throw BFGError.invalidFrame("车辆拒绝了配对请求") }
-        } else if confirmReply[6] != 1 {
-            throw BFGError.invalidFrame("车辆拒绝了配对请求")
+            guard let reply = reply else { break }
+
+            guard NinebotFrame.isFrame(reply, src: NinebotFrame.Port.bleBoard,
+                                       dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.setPwd) else {
+                diag.log("等待期间收到非配对应答，忽略")
+                continue
+            }
+            guard reply.count == 7 else {
+                diag.log("配对应答长度异常（\(reply.count) 字节），忽略")
+                continue
+            }
+            if reply[6] == 0 {
+                diag.log("车端尚未确认，继续等待按键…")
+                continue
+            }
+            if reply[6] != 1 {
+                throw BFGError.invalidFrame("车辆拒绝了配对请求")
+            }
+            confirmed = true
+            break
+        }
+        guard confirmed else {
+            throw BFGError.invalidFrame("配对确认超时；请唤醒车辆并在 60 秒内按键确认")
         }
         diag.log("车端已确认配对")
 
@@ -123,7 +150,8 @@ public final class BFGClient {
         try transport.establishSession(password16: pwd16, authParam16: authParam)
         let verifyReply = try await transport.sendSession(authPlain, timeoutSeconds: 6)
         guard let verifyReply = verifyReply,
-              NinebotFrame.isFrame(verifyReply, src: NinebotFrame.Port.bleBoard, dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.auth),
+              NinebotFrame.isFrame(verifyReply, src: NinebotFrame.Port.bleBoard,
+                                   dst: NinebotFrame.Port.phone, cmd: NinebotFrame.Cmd.auth),
               verifyReply.count >= 7, verifyReply[6] == 1 else {
             throw BFGError.invalidFrame("车端已确认，但新凭据认证失败；请重新连接验证")
         }
@@ -170,6 +198,7 @@ public final class BFGClient {
         }
 
         try transport.establishSession(password16: Array(pwd.prefix(16)), authParam16: authParam)
+        transport.resetSessionCounter(2)
 
         // AUTH 验证
         let authPlain = NinebotFrame.authHeader + serialBytes
