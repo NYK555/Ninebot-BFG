@@ -19,7 +19,9 @@ public final class Encryption2 {
     private var authParam: [UInt8]?
 
     public init(bluetoothName: String) {
-        let name = Array(bluetoothName.utf8)
+        // 关键：Android 版用 getBytes(US_ASCII)，非 ASCII 字符会被替换成 '?'(0x3F)。
+        // 用 UTF-8 会产生多字节序列，导致派生密钥完全不同 → PRE_COMM 解密失败。
+        let name = Encryption2.asciiBytes(bluetoothName)
         self.initialKey = Encryption2.deriveKey(name, Encryption2.dataBasic)
         let material: [UInt8]
         if name.count <= 16 {
@@ -28,6 +30,20 @@ public final class Encryption2 {
             material = Encryption2.pad16(Array(name[(name.count - 16)...]))
         }
         self.nameKeyMaterial = material
+    }
+
+    /// 等价于 Java `String.getBytes(US_ASCII)`：非 ASCII 字符替换为 '?'。
+    public static func asciiBytes(_ s: String) -> [UInt8] {
+        var out = [UInt8]()
+        out.reserveCapacity(s.utf8.count)
+        for scalar in s.unicodeScalars {
+            if scalar.value < 0x80 {
+                out.append(UInt8(scalar.value))
+            } else {
+                out.append(0x3F) // '?'
+            }
+        }
+        return out
     }
 
     /// 从两段字节派生 16 字节密钥：pad16(a) ‖ pad16(b) 的 SHA-1 取前 16 字节。
