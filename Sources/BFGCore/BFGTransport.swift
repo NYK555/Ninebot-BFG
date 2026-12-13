@@ -18,6 +18,9 @@ public protocol BFGTransport: AnyObject {
     /// 用 16 字节密码 + 16 字节 authParam 建立会话密钥。配对成功后调用一次。
     func establishSession(password16: [UInt8], authParam16: [UInt8]) throws
 
+    /// 用蓝牙名派生的密钥材料建立会话（配对流程 SET_PWD 阶段使用）。
+    func establishNameSession(authParam16: [UInt8]) throws
+
     /// 发送 PRE_COMM，返回车辆应答明文（已用 initialKey 解密）。
     func sendPreComm(_ plain: [UInt8]) async throws -> [UInt8]?
 
@@ -26,5 +29,12 @@ public protocol BFGTransport: AnyObject {
 
     /// 发送会话明文帧，返回车辆应答明文（已用 sessionKey 解密、校验 MAC）。
     /// 调用前必须已通过 `establishSession` 建立会话。
-    func sendSession(_ plain: [UInt8]) async throws -> [UInt8]?
+    func sendSession(_ plain: [UInt8], timeoutSeconds: Double) async throws -> [UInt8]?
+}
+
+public extension BFGTransport {
+    /// 默认 5 秒超时。
+    func sendSession(_ plain: [UInt8]) async throws -> [UInt8]? {
+        try await sendSession(plain, timeoutSeconds: 5)
+    }
 }
