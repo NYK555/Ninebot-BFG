@@ -26,6 +26,14 @@ public final class BFGClient {
         public var colorDisplayVersion: Int = -1
         public var energyWh: Int = -1
         public var remainingMah: Int = -1
+        /// 仪表侧电量百分比（DIS 0xB5 / `rBattery`）。
+        ///
+        /// 这是**仪表实际显示的电量**，由仪表自己聚合 BMS 数据算出，
+        /// 与 BFG 计量板的 SOC（0x02）是两个独立来源。
+        /// Android 原版用它作为 `disSoc` 参与通信模式判定。
+        public var disSoc: Int = -1
+        /// 仪表侧电压（DIS 0xB1 / `rVrlaVoltage`），铅酸电压读数。
+        public var disVrlaVoltage: Int = -1
         public var scannedCapacity: Int = -1
         public var writeCommandSent = false
         public var writeAckSeen = false
@@ -272,8 +280,17 @@ public final class BFGClient {
         result.energyWh = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x1E, dataLen: 2)
         result.remainingMah = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x44, dataLen: 2)
 
+        // 仪表侧电量与电压：这是**仪表实际显示的值**，与 BFG 计量板的 SOC 独立。
+        // 对齐 Android：`READ_DIS_BATTERY = 5AA5013E0101B502`、
+        // `READ_DIS_VRLA_VOLTAGE = 5AA5013E0101B102`，读失败不中断。
+        result.disSoc = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0xB5, dataLen: 2)
+        result.disVrlaVoltage = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0xB1, dataLen: 2)
+        diag.log("仪表电量 0xB5 = \(result.disSoc)%"
+            + (result.disSoc == result.soc ? "（与 BFG SOC 一致）" : "（BFG SOC = \(result.soc)%，两者不同）")
+            + "；仪表电压 0xB1 = \(result.disVrlaVoltage)")
+
         // 诊断读取：全部只读，失败只记日志，不参与任何写入判断。
-        result.diagnostics = await runDiagnostics(currentSoc: result.soc)
+        result.diagnostics = await runDiagnostics()
 
         // 常规容量不合理时做兼容性扫描
         if CapacityCompatibilityResolver.isPlausible(result.capacity) {
@@ -283,11 +300,16 @@ public final class BFGClient {
         }
 
         // 决策通信模式
+        //
+        // `disSoc` 必须是**仪表电量 0xB5**，不是 BFG 的 SOC。
+        // Android 原版传的是 `result.disBatteryRaw`（DIS 0xB5）。
+        // 仪表电量读不到时退回 BFG SOC，否则会误判为 UNSUPPORTED。
+        let decisionDisSoc = result.disSoc >= 0 ? result.disSoc : result.soc
         let decision = CommunicationModeResolver.resolve(
             profile: result.profile,
             bfgSoc: result.soc,
             bfgCapacity: result.capacity,
-            disSoc: result.soc,
+            disSoc: decisionDisSoc,
             disVoltage: result.nominalVoltage,
             dashboardVersion: result.dashboardVersion,
             bfgVersion: result.meterVersion,
@@ -449,7 +471,7 @@ public final class BFGClient {
     /// 背景：第三方网页版工具（`xiaoxun007/ninebotcal`）把 `DIS 0x92` 读成 2 字节，
     /// 并额外读 `0xB1`（电压）和 `0xB5`（仪表 SOC）。这些寄存器官方文档里没有
     /// 直接对应项，所以必须实测确认，不能凭猜测改写入逻辑。
-    private func runDiagnostics(currentSoc: Int) async -> [String: Int] {
+    private func runDiagnostics() async -> [String: Int] {
         var out: [String: Int] = [:]
 
         // 0x92 按 2 字节读：若高字节非零，说明这个配置项实际是 16 位。
@@ -464,23 +486,7 @@ public final class BFGClient {
             diag.log("诊断 DIS 0x92（2字节）读取失败，忽略")
         }
 
-        // 0xB1 疑似电池电压（第三方工具标注为 voltage）
-        if let v = try? await readRegister(dst: NinebotFrame.Port.dashboard, index: 0xB1, dataLen: 2, timeoutSeconds: 2.5) {
-            out["DIS:0xB1"] = v
-            // 常见编码是 0.1V 单位；仅做提示，不做判断
-            diag.log("诊断 DIS 0xB1 = \(v)（若为 0.1V 单位则 ≈ \(String(format: "%.1f", Double(v) / 10.0))V）")
-        } else {
-            diag.log("诊断 DIS 0xB1 读取失败，忽略")
-        }
-
-        // 0xB5 疑似仪表侧 SOC（第三方工具标注为 DIS SOC）
-        if let s = try? await readRegister(dst: NinebotFrame.Port.dashboard, index: 0xB5, dataLen: 2, timeoutSeconds: 2.5) {
-            out["DIS:0xB5"] = s
-            diag.log("诊断 DIS 0xB5 = \(s)" + (s == currentSoc ? "（与 BFG SOC 一致）" : "（与 BFG SOC=\(currentSoc) 不同）"))
-        } else {
-            diag.log("诊断 DIS 0xB5 读取失败，忽略")
-        }
-
+        // 0xB1 / 0xB5 已提升为主流程正式读取（仪表电量与电压），这里只保留 0x92 的双字节验证。
         return out
     }
 
