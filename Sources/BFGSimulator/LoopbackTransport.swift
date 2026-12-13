@@ -12,6 +12,10 @@ public final class LoopbackTransport: BFGTransport {
     private var enc: Encryption2?
     private var sessionReady = false
     private var sendCounter = 1
+    private var discardIncoming = false
+
+    /// 上一次 fire-and-forget 发出的明文帧，供 `awaitNotify` 取模拟器应答。
+    private var lastFireAndForget: [UInt8]?
 
     public init(simulator: BFGVehicleSimulator) {
         self.simulator = simulator
@@ -21,6 +25,7 @@ public final class LoopbackTransport: BFGTransport {
         enc = Encryption2(bluetoothName: deviceName)
         sessionReady = false
         sendCounter = 1
+        lastFireAndForget = nil
     }
 
     public func establishSession(password16: [UInt8], authParam16: [UInt8]) throws {
@@ -35,35 +40,56 @@ public final class LoopbackTransport: BFGTransport {
         sessionReady = true
     }
 
+    public func resetSessionCounter(_ value: Int) {
+        sendCounter = max(1, min(value, 0xFFFF))
+    }
+
+    public func setDiscardIncoming(_ discard: Bool) {
+        discardIncoming = discard
+    }
+
     public func sendPreComm(_ plain: [UInt8]) async throws -> [UInt8]? {
         guard let enc = enc else { throw BFGError.sessionNotEstablished }
-        // 加密发出
         let encrypted = try enc.encryptPreComm(plain)
-        // 真机会走 BLE；这里直接把加密帧交给模拟器（模拟器不校验 Enc2，收明文）
-        // 为了让模拟器看到明文 PRE_COMM，这里解密回明文
         let plainForSim = try enc.decryptPreComm(encrypted)
         guard let replyPlain = try simulator.handle(plainForSim) else { return nil }
-        // 模拟器应答明文，用 initialKey 加密后再解密，模拟真实链路
         let replyEnc = try enc.encryptPreComm(replyPlain)
         return try enc.decryptPreComm(replyEnc)
     }
 
-    public func sendHandshake(_ plain: [UInt8]) async throws -> [UInt8]? {
-        // AUTH / SET_PWD 明文直传
-        guard let replyPlain = try simulator.handle(plain) else { return nil }
-        return replyPlain
-    }
-
     public func sendSession(_ plain: [UInt8], timeoutSeconds: Double) async throws -> [UInt8]? {
         guard let enc = enc, sessionReady else { throw BFGError.sessionNotEstablished }
-        // 加密发出（counter 写帧尾）
         let encrypted = try enc.encryptSn(plain, counter: nextCounter())
-        // 真机会走 BLE；这里模拟器收明文，先解密
         let decoded = try enc.decryptSn(encrypted)
         guard decoded.macOk else { throw BFGError.invalidFrame("环回 MAC 校验失败") }
         guard let replyPlain = try simulator.handle(decoded.plain) else { return nil }
-        // 模拟器应答明文，用 sessionKey 加密再解密，模拟真实链路
-        let replyEnc = try enc.encryptSn(replyPlain, counter: nextCounter())
+        return try encryptReply(replyPlain, enc: enc)
+    }
+
+    public func sendSessionFireAndForget(_ plain: [UInt8]) throws {
+        guard let enc = enc, sessionReady else { throw BFGError.sessionNotEstablished }
+        let encrypted = try enc.encryptSn(plain, counter: nextCounter())
+        let decoded = try enc.decryptSn(encrypted)
+        guard decoded.macOk else { throw BFGError.invalidFrame("环回 MAC 校验失败") }
+        lastFireAndForget = decoded.plain
+    }
+
+    public func awaitNotify(timeoutSeconds: Double) async throws -> [UInt8]? {
+        guard let enc = enc, sessionReady else { throw BFGError.sessionNotEstablished }
+        guard let pending = lastFireAndForget else { return nil }
+        guard !discardIncoming else { return nil }
+        // 保留 pending：真实车端在按键确认前会多次推送 status=0，
+        // 每次 awaitNotify 都算一次「车端再次推送」。
+        guard let replyPlain = try simulator.handle(pending) else { return nil }
+        // 配对应答为 status=1 后清理
+        if replyPlain.count >= 7, replyPlain[5] == NinebotFrame.Cmd.setPwd, replyPlain[6] == 1 {
+            lastFireAndForget = nil
+        }
+        return try encryptReply(replyPlain, enc: enc)
+    }
+
+    private func encryptReply(_ plain: [UInt8], enc: Encryption2) throws -> [UInt8] {
+        let replyEnc = try enc.encryptSn(plain, counter: nextCounter())
         let replyDecoded = try enc.decryptSn(replyEnc)
         guard replyDecoded.macOk else { throw BFGError.invalidFrame("环回应答 MAC 校验失败") }
         return replyDecoded.plain
