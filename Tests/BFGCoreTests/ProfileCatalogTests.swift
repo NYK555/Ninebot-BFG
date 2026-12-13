@@ -76,8 +76,8 @@ final class ProfileCatalogTests: XCTestCase {
     /// index=5 在 48V 下是 24.5Ah，在 72/60V 下是 26Ah。
     func testIndex5Exception() {
         XCTAssertEqual(BfgProfileCatalog.expectedCore(0x52), 24500)
-        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x50), 20000)
-        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x51), 26000)
+        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x50), 26000)  // index=5, code=0 → 72V → 26Ah
+        XCTAssertEqual(BfgProfileCatalog.expectedCore(0x51), 26000)  // index=5, code=1 → 60V → 26Ah
     }
 
     /// 每个档位都能反查到 profile 字节，且写出来的 profile 解析回同一容量。
