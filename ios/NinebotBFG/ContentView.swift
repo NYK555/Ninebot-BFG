@@ -298,6 +298,9 @@ struct ContentView: View {
         defer { busy = false; scanning = false }
 
         let transport = BleTransport()
+        transport.onLog = { line in
+            AppLogger.shared.core(line)
+        }
         pendingTransport = transport
         do {
             let list = try await transport.scanForDevices(timeout: 12)
