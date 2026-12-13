@@ -36,6 +36,10 @@ public final class BFGClient {
         public var disVrlaVoltage: Int = -1
         /// 0x44 / 0x1C 的比值是否与仪表 SOC 吻合（验证 0x1C 是满容量）。
         public var capacityRatioMatchesSoc = false
+        /// 0x1C × 参考电压（0xB1）得到的能量（Wh）。
+        public var energyWhStored: Int?
+        /// 计量模块采用的参考电压（V），来自 DIS 0xB1。
+        public var referenceVoltage: Double = -1
         public var scannedCapacity: Int = -1
         public var writeCommandSent = false
         public var writeAckSeen = false
@@ -53,6 +57,41 @@ public final class BFGClient {
         /// 键为 `"模块:寄存器"`，例如 `"DIS:0x92"`。用于核实「仪表是否用 2 字节
         /// 存容量档」这类假设 —— 这些读取永远不参与写入决策。
         public var diagnostics: [String: Int] = [:]
+
+        /// 用「电池真实满容量」判定 0x1C 是 16 位溢出还是电压基准失配。
+        ///
+        /// 两种可能都会让寄存器值小于真实容量，必须用**能量守恒**区分：
+        /// - 电压基准失配：`0x1C × 参考电压 ≈ 真实容量 × 电池标称电压`
+        ///   实车 `65500 × 50.81 = 3328.1Wh ≈ 80000 × 41.6 = 3328.0Wh` ✓
+        /// - 16 位溢出：`0x1C` 应恰为 65535（被截断），能量关系不成立
+        ///
+        /// - Parameter realCapacity: 电池真实满容量（mAh），来自用户输入的容量选择。
+        /// - Returns: 人话解释；未检测到异常或数据不足时返回 nil。
+        public func evaluateCapacityBasis(realCapacity: Int) -> String? {
+            guard realCapacity > 0, capacity > 0 else { return nil }
+            return CapacityBasisMismatch.explanation(
+                registerFull: capacity,
+                realCapacity: realCapacity,
+                referenceVoltage: referenceVoltage > 0 ? referenceVoltage : nil
+            )
+        }
+
+        /// 由能量守恒推算电池标称电压（V）。数据不足返回 nil。
+        ///
+        /// 实车 `65500 × 50.81 / 80000 = 41.60V`，恰为 13 串磷酸铁锂标称 `13 × 3.2`。
+        public func inferNominalVoltage(realCapacity: Int) -> Double? {
+            guard referenceVoltage > 0 else { return nil }
+            return CapacityBasisMismatch.inferRealNominalVoltage(
+                registerFull: capacity,
+                referenceVoltage: referenceVoltage,
+                realCapacity: realCapacity
+            )
+        }
+
+        /// 容量显示偏差百分比。负值表示显示偏低。实车 −18.1%。
+        public func capacityDeviationPercent(realCapacity: Int) -> Double? {
+            CapacityBasisMismatch.deviationPercent(registerFull: capacity, realCapacity: realCapacity)
+        }
     }
 
     private let transport: BFGTransport
@@ -263,10 +302,6 @@ public final class BFGClient {
         // 实测验证：0x44 / 0x1C = 81.0000%，与仪表 SOC 81% 完全吻合，
         // 说明 0x1C 是分母（满容量），0x44 是分子（剩余容量）。
         diag.log("满容量 0x1C = \(result.capacity)mAh")
-        if CapacityScaleFactor.looksScaled(result.capacity) {
-            diag.log("注意：0x1C 贴近 16 位上限 \(CapacityScaleFactor.maxRegisterValue)mAh，"
-                + "真实容量可能超出寄存器可表示范围，被固件压缩存储")
-        }
 
         result.disConfigRaw = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x92, dataLen: 1)
         result.nominalVoltage = result.disConfigRaw > 0 ? DisVoltageConfig.nominalVoltage(result.disConfigRaw) : -1
@@ -282,8 +317,18 @@ public final class BFGClient {
         result.energyWh = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x1E, dataLen: 2)
         result.remainingMah = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x44, dataLen: 2)
 
-        // 容量缩放检测：0x44（剩余）与 0x1C（满容量）的比值应与 SOC 一致。
-        // 若 0x1C 贴近 16 位上限，说明大容量电池被压缩存储，续航会等比低估。
+        // 仪表侧电量与电压：这是**仪表实际显示的值**，与 BFG 计量板的 SOC 独立。
+        // 对齐 Android：`READ_DIS_BATTERY = 5AA5013E0101B502`、
+        // `READ_DIS_VRLA_VOLTAGE = 5AA5013E0101B102`，读失败不中断。
+        result.disSoc = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0xB5, dataLen: 2)
+        result.disVrlaVoltage = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0xB1, dataLen: 2)
+        let refVoltage = CapacityBasisMismatch.referenceVoltage(b1Raw: result.disVrlaVoltage)
+        diag.log("仪表电量 0xB5 = \(result.disSoc)%"
+            + (result.disSoc == result.soc ? "（与 BFG SOC 一致）" : "（BFG SOC = \(result.soc)%，两者不同）")
+            + "；仪表电压 0xB1 = \(result.disVrlaVoltage)"
+            + (refVoltage.map { "（≈\(String(format: "%.2f", $0))V）" } ?? ""))
+
+        // 容量语义校验：0x44（剩余）与 0x1C（满容量）的比值应与 SOC 一致。
         if result.capacity > 0, result.remainingMah > 0 {
             let ratio = Double(result.remainingMah) / Double(result.capacity) * 100.0
             diag.log("剩余容量 0x44 = \(result.remainingMah)mAh，0x44/0x1C = \(String(format: "%.2f", ratio))%"
@@ -294,14 +339,18 @@ public final class BFGClient {
             }
         }
 
-        // 仪表侧电量与电压：这是**仪表实际显示的值**，与 BFG 计量板的 SOC 独立。
-        // 对齐 Android：`READ_DIS_BATTERY = 5AA5013E0101B502`、
-        // `READ_DIS_VRLA_VOLTAGE = 5AA5013E0101B102`，读失败不中断。
-        result.disSoc = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0xB5, dataLen: 2)
-        result.disVrlaVoltage = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0xB1, dataLen: 2)
-        diag.log("仪表电量 0xB5 = \(result.disSoc)%"
-            + (result.disSoc == result.soc ? "（与 BFG SOC 一致）" : "（BFG SOC = \(result.soc)%，两者不同）")
-            + "；仪表电压 0xB1 = \(result.disVrlaVoltage)")
+        // 电压基准失配检测：能量 = 容量 × 参考电压。
+        //
+        // 若寄存器容量 × 参考电压 与「真实容量 × 电池标称电压」吻合，
+        // 说明只是电压基准不同，不是 16 位溢出，也不是容量被压缩。
+        // 实车：65500 × 50.81V = 3328.1Wh ≈ 80000 × 41.6V = 3328.0Wh。
+        //
+        // 真实容量由界面按用户输入回填后调用 `evaluateCapacityBasis(realCapacity:)`。
+        if let ref = refVoltage, result.capacity > 0 {
+            result.energyWhStored = Int((Double(result.capacity) * ref).rounded())
+            result.referenceVoltage = ref
+            diag.log("0x1C × 0xB1 = \(result.energyWhStored ?? 0)Wh（参考电压 \(String(format: "%.2f", ref))V）")
+        }
 
         // 诊断读取：全部只读，失败只记日志，不参与任何写入判断。
         result.diagnostics = await runDiagnostics()
