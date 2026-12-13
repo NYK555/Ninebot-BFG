@@ -85,7 +85,7 @@ final class SimulatorEndToEndTests: XCTestCase {
     /// 没有备份就不允许写入。
     func testWriteBlockedWithoutBackup() async throws {
         let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
-        // 让 DIS 配置读到无法识别的值 → 备份不可恢复
+        // 让 DIS 配置读到无法识别的值（低半字节 0xF 不是有效电压档）→ 备份不可恢复
         sim.disConfigRaw = 0x0F
         let transport = LoopbackTransport(simulator: sim)
         let creds = InMemoryCredentialStore()
@@ -101,6 +101,26 @@ final class SimulatorEndToEndTests: XCTestCase {
             // 写入指令不能发出
             XCTAssertEqual(sim.profile, 0x12)
         }
+    }
+
+    /// 厂商私有 DIS 值（0x33）也能正常备份并写入。
+    func testVendorDisValueAllowsWrite() async throws {
+        let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
+        sim.disConfigRaw = 0x33  // 48V 档，不在常见集合内
+        sim.profile = 0x51       // 60V / 26000mAh
+        sim.capacity = UInt16(BfgProfileCatalog.expectedCore(0x51))
+        let transport = LoopbackTransport(simulator: sim)
+        let creds = InMemoryCredentialStore()
+        let backups = InMemoryBackupStore()
+        let client = BFGClient(transport: transport, credentials: creds, backups: backups)
+
+        _ = try await client.pair(deviceName: sim.name)
+        let r = try await client.execute(operation: .readOnly, deviceKey: "NB1234567890AB")
+        XCTAssertTrue(r.backup?.isRestorable ?? false, "0x33 应该能建立备份")
+
+        let saved = backups.load(serial: "NB1234567890AB")
+        XCTAssertNotNil(saved)
+        XCTAssertEqual(saved?.disConfigRaw, 0x33)
     }
 
     /// 恢复：把写坏的参数写回原值。
