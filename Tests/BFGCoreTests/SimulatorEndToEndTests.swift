@@ -56,8 +56,95 @@ final class SimulatorEndToEndTests: XCTestCase {
         let result = try await client.execute(operation: .writeDisVoltage(48), deviceKey: "NB1234567890AB")
 
         XCTAssertTrue(result.writeCommandSent)
+        XCTAssertTrue(result.verified)
         XCTAssertEqual(sim.disConfigRaw, 0x53)  // 48V
-        XCTAssertEqual(result.nominalVoltage, 60)  // 读的是写入前
+        XCTAssertEqual(result.disConfigRaw, 0x53)
+    }
+
+    /// 读取成功后必须自动保存原车参数备份。
+    func testReadSavesBackup() async throws {
+        let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
+        let transport = LoopbackTransport(simulator: sim)
+        let creds = InMemoryCredentialStore()
+        let backups = InMemoryBackupStore()
+        let client = BFGClient(transport: transport, credentials: creds, backups: backups)
+
+        _ = try await client.pair(deviceName: sim.name)
+        let result = try await client.execute(operation: .readOnly, deviceKey: "NB1234567890AB")
+
+        let saved = backups.load(serial: "NB1234567890AB")
+        XCTAssertNotNil(saved)
+        XCTAssertEqual(saved?.profile, 0x12)
+        XCTAssertEqual(saved?.disConfigRaw, 0x52)
+        XCTAssertTrue(saved?.isRestorable ?? false)
+        XCTAssertEqual(saved?.profileVoltage, 60)
+        XCTAssertEqual(saved?.profileCapacity, 10500)
+        XCTAssertEqual(result.backup?.profile, 0x12)
+    }
+
+    /// 没有备份就不允许写入。
+    func testWriteBlockedWithoutBackup() async throws {
+        let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
+        // 让 DIS 配置读到无法识别的值 → 备份不可恢复
+        sim.disConfigRaw = 0x0F
+        let transport = LoopbackTransport(simulator: sim)
+        let creds = InMemoryCredentialStore()
+        let backups = InMemoryBackupStore()
+        let client = BFGClient(transport: transport, credentials: creds, backups: backups)
+
+        _ = try await client.pair(deviceName: sim.name)
+        do {
+            _ = try await client.execute(operation: .writeProfile(0x22), deviceKey: "NB1234567890AB")
+            XCTFail("没有可恢复备份时应该拒绝写入")
+        } catch {
+            XCTAssertTrue(error is BFGError)
+            // 写入指令不能发出
+            XCTAssertEqual(sim.profile, 0x12)
+        }
+    }
+
+    /// 恢复：把写坏的参数写回原值。
+    func testRestoreFromBackup() async throws {
+        let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
+        let transport = LoopbackTransport(simulator: sim)
+        let creds = InMemoryCredentialStore()
+        let backups = InMemoryBackupStore()
+        let client = BFGClient(transport: transport, credentials: creds, backups: backups)
+
+        _ = try await client.pair(deviceName: sim.name)
+
+        // 1. 先读一次，建立备份（原值 0x12 / 0x52）
+        _ = try await client.execute(operation: .readOnly, deviceKey: "NB1234567890AB")
+        guard let backup = backups.load(serial: "NB1234567890AB") else {
+            return XCTFail("应已保存备份")
+        }
+
+        // 2. 改成别的档位
+        _ = try await client.execute(operation: .writeProfile(0x22), deviceKey: "NB1234567890AB")
+        XCTAssertEqual(sim.profile, 0x22)
+
+        // 3. 用备份恢复
+        let restored = try await client.restore(from: backup)
+        XCTAssertEqual(sim.profile, 0x12)
+        XCTAssertEqual(sim.disConfigRaw, 0x52)
+        XCTAssertTrue(restored.verified)
+    }
+
+    /// 恢复只写原始字节，不做电压换算（保留高半字节）。
+    func testWriteDisRawPreservesHighNibble() async throws {
+        let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
+        sim.disConfigRaw = 0xC2  // 60V，高半字节 C
+        let transport = LoopbackTransport(simulator: sim)
+        let creds = InMemoryCredentialStore()
+        let backups = InMemoryBackupStore()
+        let client = BFGClient(transport: transport, credentials: creds, backups: backups)
+
+        _ = try await client.pair(deviceName: sim.name)
+        _ = try await client.execute(operation: .readOnly, deviceKey: "NB1234567890AB")
+
+        let r = try await client.writeDisRaw(0xC3, sn: "NB1234567890AB")
+        XCTAssertTrue(r.verified)
+        XCTAssertEqual(sim.disConfigRaw, 0xC3)
     }
 
     func testReadOnlySerialBlocksWrite() async throws {
