@@ -24,6 +24,29 @@ final class VehicleBackupTests: XCTestCase {
         XCTAssertEqual(b.profileVoltage, 60)
     }
 
+    /// 以仪表为准：仪表 48V 正确，计量模块 60V 配错，权威电压必须是 48V。
+    func testAuthoritativeVoltagePrefersMeter() {
+        let b = make(profile: 0x51, dis: 0x33)
+        XCTAssertTrue(b.voltageMismatch, "两处电压不一致应被标记")
+        XCTAssertEqual(b.authoritativeVoltage, 48, "仪表 48V 为准，不能取计量模块的 60V")
+    }
+
+    /// 两处一致时不算不一致，权威电压照常。
+    func testVoltageMatchNoMismatch() {
+        // Profile 0x52 = 48V；DIS 0x53 = 48V
+        let b = make(profile: 0x52, dis: 0x53)
+        XCTAssertFalse(b.voltageMismatch)
+        XCTAssertEqual(b.authoritativeVoltage, 48)
+    }
+
+    /// 仪表读不到时退回 Profile。
+    func testAuthoritativeVoltageFallsBackToProfile() {
+        let b = make(profile: 0x51, dis: 0x00)
+        XCTAssertEqual(b.disVoltage, -1)
+        XCTAssertEqual(b.authoritativeVoltage, 60)
+        XCTAssertFalse(b.voltageMismatch)
+    }
+
     func testObservedValuesHaveNoWarning() {
         for raw in [0xC1, 0xC2, 0x51, 0x52, 0x53] {
             let b = make(profile: 0x12, dis: raw)
