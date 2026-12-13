@@ -25,6 +25,8 @@ struct ContentView: View {
     @State private var deviceList: [DiscoveredDevice] = []
     @State private var showDevicePicker = false
     @State private var pendingTransport: BleTransport?
+    /// 车原始蓝牙名（密钥由它派生，必须与配对时完全一致）
+    @State private var deviceRawName = ""
 
     struct Readout {
         var profile: Int
@@ -216,7 +218,7 @@ struct ContentView: View {
         }
     }
 
-    /// 设备列表弹窗：展示扫描到的 BLE 设备，用户手动点选目标车。
+    /// 设备列表弹窗：只列出名字含 14 位 SN 的车辆，用户手动点选目标车。
     private var devicePickerSheet: some View {
         NavigationView {
             List {
@@ -225,29 +227,49 @@ struct ContentView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(device.displayName)
-                                    .font(.body)
-                                Text(device.isLikelyVehicle ? "可能是一号车" : "其他设备")
+                                    .font(.system(.body, design: .monospaced))
+                                if device.rawName != device.name {
+                                    Text(device.rawName)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Text(device.systemConnected ? "系统蓝牙已连接" : "广播中")
                                     .font(.caption)
-                                    .foregroundColor(device.isLikelyVehicle ? .teal : .secondary)
+                                    .foregroundColor(device.systemConnected ? .teal : .secondary)
                             }
                             Spacer()
-                            Text("RSSI \(device.rssi)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            if device.systemConnected {
+                                Text("已连接")
+                                    .font(.caption)
+                                    .foregroundColor(.teal)
+                            } else {
+                                Text("RSSI \(device.rssi)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
                         }
                     }
                     .disabled(busy)
                 }
                 if deviceList.isEmpty {
-                    Text("未扫描到设备，请靠近车辆后重试")
-                        .foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("没有发现 14 位 SN 的车辆")
+                            .font(.headline)
+                        Text("列表只显示名字里带 14 位序列号的设备（例如 4LDAG2629J0590）。\n\n如果车辆就在旁边却扫不到：\n1. 打开车电源，靠近 1 米内\n2. 关掉「九号出行」App（它会一直占着车）\n3. 到 设置 → 蓝牙，把车辆「忽略/断开」\n4. 回来重新扫描")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 8)
                 }
             }
             .navigationTitle("选择车辆")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { showDevicePicker = false }
+                    Button("重新扫描") { showDevicePicker = false; Task { await startScan() } }
+                }
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { showDevicePicker = false }
                 }
             }
         }
@@ -266,22 +288,26 @@ struct ContentView: View {
         BFGClient(transport: transport, credentials: KeychainCredentialStore(), diag: diag)
     }
 
-    /// 第一步：扫描附近 BLE 设备，弹出列表供用户手动选择目标车。
+    /// 第一步：扫描附近 BLE 设备（只收 14 位 SN 的车），弹出列表供用户手动选择目标车。
     private func startScan() async {
         busy = true
         scanning = true
         status = "扫描中…"
         deviceList = []
-        logger.action("开始扫描附近 BLE 设备")
+        logger.action("开始扫描，只收录名字含 14 位序列号的车辆")
         defer { busy = false; scanning = false }
 
         let transport = BleTransport()
         pendingTransport = transport
         do {
-            let list = try await transport.scanForDevices(timeout: 8)
+            let list = try await transport.scanForDevices(timeout: 12)
             deviceList = list
-            logger.action("扫描完成，发现 \(list.count) 台设备")
-            status = "请从列表选择车辆"
+            let connectedCount = list.filter { $0.systemConnected }.count
+            logger.action("扫描完成，发现 \(list.count) 台九号车辆（其中 \(connectedCount) 台已被系统蓝牙连接）")
+            for d in list {
+                logger.info("  \(d.name)  \(d.systemConnected ? "已连接" : "RSSI \(d.rssi)")  原名=\(d.rawName)")
+            }
+            status = list.isEmpty ? "未发现车辆" : "请从列表选择车辆"
             showDevicePicker = true
         } catch {
             status = "扫描失败"
@@ -298,17 +324,30 @@ struct ContentView: View {
         }
         busy = true
         status = "连接中…"
-        logger.action("选择设备 \(device.displayName)，开始连接")
+        logger.action("选择车辆 \(device.name)，开始连接")
         defer { busy = false }
 
         do {
-            let name = try await transport.connectToDevice(id: device.id)
+            let rawName = try await transport.connectToDevice(id: device.id)
+            deviceRawName = rawName
+            logger.info("已连接，蓝牙名 = \(rawName)")
             let c = makeClient(transport: transport)
-            let paired = try await c.pair(deviceName: name)
-            sn = paired
-            client = c
-            status = "已配对"
-            logger.action("配对成功，SN=\(paired)")
+
+            // 已有凭据（之前配对过）：直接恢复会话，免按键；否则走完整配对
+            if let _ = KeychainCredentialStore().load(deviceKey: device.name) {
+                logger.action("已有 \(device.name) 的配对凭据，直接恢复会话")
+                try await c.resumeSession(deviceKey: device.name, deviceName: rawName)
+                sn = device.name
+                client = c
+                status = "已连接"
+                logger.action("会话恢复成功，SN=\(device.name)")
+            } else {
+                let paired = try await c.pair(deviceName: rawName)
+                sn = paired
+                client = c
+                status = "已配对"
+                logger.action("配对成功，SN=\(paired)")
+            }
         } catch {
             status = "连接失败"
             logger.error("连接失败：\(error)")
@@ -325,7 +364,7 @@ struct ContentView: View {
             guard let c = client else {
                 throw BFGError.sessionNotEstablished
             }
-            try await c.resumeSession(deviceKey: sn)
+            try await c.resumeSession(deviceKey: sn, deviceName: deviceRawName)
             let r = try await c.execute(operation: .readOnly, deviceKey: sn)
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
             status = "读取完成"
@@ -400,7 +439,7 @@ struct ContentView: View {
             guard let c = client else {
                 throw BFGError.sessionNotEstablished
             }
-            try await c.resumeSession(deviceKey: sn)
+            try await c.resumeSession(deviceKey: sn, deviceName: deviceRawName)
             let r = try await c.execute(operation: .writeProfile(UInt8(profile)), deviceKey: sn)
             result = Readout(profile: r.afterProfile >= 0 ? r.afterProfile : r.profile,
                              soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
