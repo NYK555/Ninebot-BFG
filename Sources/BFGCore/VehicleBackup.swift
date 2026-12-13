@@ -79,6 +79,21 @@ public struct VehicleBackup: Codable, Equatable {
     /// 备份里记录的 DIS 电压。
     public var disVoltage: Int { DisVoltageConfig.nominalVoltage(disConfigRaw) }
 
+    /// 权威电压：**以仪表为准**。
+    ///
+    /// 仪表 0x92 是用户实际看到的值，且编码已实证可用；计量模块的 Profile 电压码可能配错。
+    /// 实车案例：仪表 48V（正确），计量模块 60V（配错），必须按 48V 处理。
+    public var authoritativeVoltage: Int {
+        if disVoltage > 0 { return disVoltage }
+        return profileVoltage
+    }
+
+    /// 计量模块电压是否与仪表不一致（需要校正）。
+    public var voltageMismatch: Bool {
+        guard profileVoltage > 0, disVoltage > 0 else { return false }
+        return profileVoltage != disVoltage
+    }
+
     /// 备份里记录的容量（mAh）。
     public var profileCapacity: Int { BfgProfileCatalog.expectedCore(profile) }
 
