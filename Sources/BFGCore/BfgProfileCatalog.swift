@@ -83,6 +83,23 @@ public enum BfgProfileCatalog {
         return String(format: "%.1f Ah", ah)
     }
 
+    /// 固件表支持的最大容量（mAh）。
+    ///
+    /// 这是**协议硬上限**：Profile 的容量只占高 4 位，共 16 档，表里最大 55 Ah。
+    /// 容量寄存器 0x1C 虽是 16 位（上限 65535 = 65.5 Ah），但那是电池上报的实测值，
+    /// 不是可写的配置档。所以 80/88/100/120/150/175 Ah 无法通过 Profile 写入。
+    public static var maxSupportedCapacity: Int {
+        coreByIndex.max() ?? -1
+    }
+
+    /// 某个容量是否能通过 Profile 写入（任意电压）。
+    public static func isWritableCapacity(_ capacityMah: Int) -> Bool {
+        for voltage in [72, 60, 48] where index(forCapacity: capacityMah, voltage: voltage) >= 0 {
+            return true
+        }
+        return false
+    }
+
     /// 在给定电压下，按目标容量（mAh）反查容量 index。找不到返回 -1。
     public static func index(forCapacity capacityMah: Int, voltage: Int) -> Int {
         let code = voltageCode(voltage)
