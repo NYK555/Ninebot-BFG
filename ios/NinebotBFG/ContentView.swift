@@ -14,11 +14,9 @@ struct ContentView: View {
     @StateObject private var logger = AppLogger.shared
     @State private var showFullLog = false
 
-    // 写入选择
+    // 写入选择：容量用 mAh 精确值（避免 Double 浮点误差导致查表失败）
     @State private var selectedVoltage = 48
-    @State private var selectedCapacity: Double = 20
-    @State private var manualCapacityText = ""
-    @State private var useManualCapacity = false
+    @State private var selectedCapacityMah = 20000
 
     // 设备列表
     @State private var scanning = false
@@ -35,6 +33,9 @@ struct ContentView: View {
         var soc: Int
         var capacity: Int
         var voltage: Int
+        /// 仪表 0x92 原始值（与 Profile 的电压档是两个独立模块）
+        var disConfigRaw: Int = -1
+        var disVoltage: Int = -1
     }
 
     /// 当前车的原车参数备份。
@@ -43,8 +44,8 @@ struct ContentView: View {
     @State private var backupStore = BackupStore()
 
     /// 当前电压下可选的容量（mAh，来自 profile 表）。
-    private var capacityOptions: [Double] {
-        BfgProfileCatalog.capacities(forVoltage: selectedVoltage).map { Double($0) / 1000.0 }
+    private var capacityOptions: [Int] {
+        BfgProfileCatalog.capacities(forVoltage: selectedVoltage)
     }
 
     var body: some View {
@@ -73,10 +74,19 @@ struct ContentView: View {
                         }
                         .disabled(busy || sn.isEmpty)
                         if let r = result {
-                            LabeledContent("Profile", value: "0x\(String(r.profile, radix: 16))")
+                            LabeledContent("Profile", value: "0x\(String(format: "%02X", r.profile))")
+                            LabeledContent("计量模块电压", value: "\(BfgProfileCatalog.nominalVoltage(r.profile)) V")
+                            LabeledContent("计量模块容量", value: BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(r.profile)))
                             LabeledContent("SOC", value: "\(r.soc)%")
-                            LabeledContent("容量", value: "\(r.capacity) mAh")
-                            LabeledContent("电压", value: "\(r.voltage) V")
+                            LabeledContent("实测容量 0x1C", value: "\(r.capacity) mAh")
+                            if r.disConfigRaw >= 0 {
+                                LabeledContent("仪表配置 0x92", value: "0x\(String(format: "%02X", r.disConfigRaw))（\(r.disVoltage)V）")
+                            }
+                            if r.disVoltage > 0, BfgProfileCatalog.nominalVoltage(r.profile) != r.disVoltage {
+                                Text("计量模块 \(BfgProfileCatalog.nominalVoltage(r.profile))V 与仪表 \(r.disVoltage)V 不一致，这是车辆当前的真实状态。本工具只写计量模块，不改仪表。")
+                                    .font(.footnote)
+                                    .foregroundColor(.orange)
+                            }
                         }
                     }
 
@@ -158,7 +168,8 @@ struct ContentView: View {
         do {
             try await ensureSession(c)
             let r = try await c.restore(from: b)
-            result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
+            result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
+                             disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw))
             status = "已恢复原车参数"
             logger.action("恢复完成：Profile=0x\(String(r.profile, radix: 16)) DIS=0x\(String(r.disConfigRaw, radix: 16))")
         } catch {
@@ -167,57 +178,57 @@ struct ContentView: View {
         }
     }
 
-    /// 写入区：电压 + 容量选择（支持手动编辑）。
+    /// 写入区：电压 + 容量选择。
+    ///
+    /// 容量只能从固件真实支持的档位里选（见 `BfgProfileCatalog`），
+    /// 不做「手动输入任意值」—— 表里没有的容量车端根本不认，写进去等于没写。
     private var writeSection: some View {
         Section("写入（电压 + 容量）") {
             Picker("电池电压", selection: $selectedVoltage) {
-                Text("48V").tag(48)
-                Text("60V").tag(60)
                 Text("72V").tag(72)
+                Text("60V").tag(60)
+                Text("48V").tag(48)
             }
             .pickerStyle(.segmented)
             .onChange(of: selectedVoltage) { _ in
-                // 切换电压时，容量选项会变，重置为该电压下第一个候选
-                let opts = capacityOptions
+                let opts = capacityChoices
                 if let first = opts.first {
-                    selectedCapacity = first
+                    selectedCapacityMah = first.capacity
                 }
-                logger.info("切换电压为 \(selectedVoltage)V，可选容量：\(opts.map { "\($0)Ah" }.joined(separator: ", "))")
+                logger.info("切换电压为 \(selectedVoltage)V，可选容量：\(opts.map { BfgProfileCatalog.capacityText($0.capacity) }.joined(separator: "、"))")
             }
 
-            Toggle("手动输入容量", isOn: $useManualCapacity)
+            Picker("电池容量", selection: $selectedCapacityMah) {
+                ForEach(capacityChoices, id: \.capacity) { choice in
+                    Text("\(BfgProfileCatalog.capacityText(choice.capacity))  ·  0x\(String(format: "%02X", choice.profile))")
+                        .tag(choice.capacity)
+                }
+            }
 
-            if useManualCapacity {
-                HStack {
-                    TextField("容量 (Ah)", text: $manualCapacityText)
-                        .keyboardType(.decimalPad)
-                    Text("Ah")
-                        .foregroundColor(.secondary)
-                }
-            } else {
-                Picker("电池容量", selection: $selectedCapacity) {
-                    ForEach(capacityOptions, id: \.self) { ah in
-                        Text("\(ah, specifier: "%.1f") Ah").tag(ah)
-                    }
-                }
+            if let profile = selectedProfileByte {
+                LabeledContent("Profile 字节", value: "0x\(String(format: "%02X", profile))")
+                LabeledContent("写入后容量", value: BfgProfileCatalog.capacityText(selectedCapacityMah))
             }
 
             Button(action: { Task { await writeBattery() } }) {
                 Text("写入参数")
             }
-            .disabled(busy || sn.isEmpty || !canWrite)
+            .disabled(busy || sn.isEmpty || selectedProfileByte == nil)
 
-            Text("写入前会要求二次确认。写入后自动回读核验，确认车辆已生效。")
+            Text("只写计量模块 Profile（电压档 + 容量），不动仪表配置。写入后自动回读核验。")
                 .font(.footnote)
                 .foregroundColor(.secondary)
         }
     }
 
-    private var canWrite: Bool {
-        if useManualCapacity {
-            return Double(manualCapacityText) != nil
-        }
-        return capacityOptions.contains(selectedCapacity)
+    /// 当前电压下所有可选容量档位（含对应的 profile 字节）。
+    private var capacityChoices: [(capacity: Int, profile: Int)] {
+        BfgProfileCatalog.profileChoices(forVoltage: selectedVoltage)
+    }
+
+    /// 当前选择对应的 profile 字节。找不到返回 nil（此时禁止写入）。
+    private var selectedProfileByte: Int? {
+        capacityChoices.first { $0.capacity == selectedCapacityMah }?.profile
     }
 
     /// 底部实时日志面板。
@@ -472,7 +483,8 @@ struct ContentView: View {
             }
             try await ensureSession(c)
             let r = try await c.execute(operation: .readOnly, deviceKey: sn)
-            result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
+            result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
+                             disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw))
             status = "读取完成"
             logger.action("读取完成：SOC=\(r.soc)% 容量=\(r.capacity)mAh 电压=\(r.nominalVoltage)V")
 
@@ -484,42 +496,32 @@ struct ContentView: View {
                 logger.error("原车参数不完整，未能保存备份（写入将被拒绝）")
             }
 
-            // 用读到的电压/容量回填写入选择，减少手动输入出错
+            // 用读到的电压/容量回填写入选择（只回填表里真实存在的档位）
+            // 注意用 Profile 的**配置容量**回填，不要用 0x1C 的实测容量：
+            // 0x1C 是电池实际满容量（你这台是 65500mAh），可能不在固件表内。
             if r.nominalVoltage > 0 {
                 selectedVoltage = r.nominalVoltage
             }
-            if r.capacity > 0 {
-                let ah = Double(r.capacity) / 1000.0
-                let opts = capacityOptions
-                if opts.contains(ah) {
-                    selectedCapacity = ah
-                }
+            let configured = BfgProfileCatalog.expectedCore(r.profile)
+            if configured > 0, capacityOptions.contains(configured) {
+                selectedCapacityMah = configured
             }
+            logger.info("当前车辆：Profile=0x\(String(format: "%02X", r.profile))"
+                + "（\(BfgProfileCatalog.nominalVoltage(r.profile))V / \(BfgProfileCatalog.capacityText(configured))）"
+                + "，仪表 0x92=0x\(String(format: "%02X", r.disConfigRaw))"
+                + "（\(DisVoltageConfig.nominalVoltage(r.disConfigRaw))V）"
+                + "，电池实测满容量=\(r.capacity)mAh")
         } catch {
             status = "读取失败"
             logger.error("读取失败：\(error)")
         }
     }
 
-    /// 计算当前选择的 profile 字节。
+    /// 当前选择的 profile 字节（不在表里则抛错）。
     private func targetProfile() throws -> Int {
-        let capacityAh: Double
-        if useManualCapacity {
-            guard let v = Double(manualCapacityText), v > 0 else {
-                throw BFGError.invalidArgument("容量无效")
-            }
-            capacityAh = v
-        } else {
-            capacityAh = selectedCapacity
-        }
-        let capacityMah = Int((capacityAh * 1000).rounded())
-        let index = BfgProfileCatalog.index(forCapacity: capacityMah, voltage: selectedVoltage)
-        guard index >= 0 else {
-            throw BFGError.invalidArgument("该电压下没有对应 \(capacityAh)Ah 的档位，请改用预设容量")
-        }
-        let profile = BfgProfileCatalog.profile(capacityIndex: index, voltage: selectedVoltage)
-        guard profile >= 0 else {
-            throw BFGError.invalidArgument("无法构造 profile 字节")
+        guard let profile = selectedProfileByte else {
+            throw BFGError.invalidArgument(
+                "\(selectedVoltage)V 下没有 \(BfgProfileCatalog.capacityText(selectedCapacityMah)) 这个档位")
         }
         return profile
     }
@@ -535,10 +537,10 @@ struct ContentView: View {
             return
         }
 
-        let capacityText = useManualCapacity ? manualCapacityText : String(format: "%.1f", selectedCapacity)
+        let capacityText = BfgProfileCatalog.capacityText(selectedCapacityMah)
         let ok = await confirmDialog(
             title: "确认写入",
-            message: "电压 \(selectedVoltage)V，容量 \(capacityText)Ah\nProfile = 0x\(String(profile, radix: 16))\n\n写入有风险，确认车型与电池配置正确？")
+            message: "电压 \(selectedVoltage)V，容量 \(capacityText)\nProfile = 0x\(String(format: "%02X", profile))\n\n写入前已备份原车参数，可随时恢复。\n确认车型与电池配置正确？")
         guard ok else {
             logger.info("用户取消写入")
             return
@@ -556,7 +558,9 @@ struct ContentView: View {
             try await ensureSession(c)
             let r = try await c.execute(operation: .writeProfile(UInt8(profile)), deviceKey: sn)
             result = Readout(profile: r.afterProfile >= 0 ? r.afterProfile : r.profile,
-                             soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
+                             soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
+                             disConfigRaw: r.disConfigRaw,
+                             disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw))
             if r.verified {
                 status = "写入完成，核验通过"
                 logger.action("写入完成，回读核验通过（\(r.verifyReads) 次读取），实际 Profile=0x\(String(r.afterProfile, radix: 16))")
