@@ -38,6 +38,8 @@ struct ContentView: View {
         var disVoltage: Int = -1
         /// 诊断读取的原始值（只读，不参与写入判断）
         var diagnostics: [String: Int] = [:]
+        /// 仪表电量百分比（DIS 0xB5），仪表实际显示的值
+        var disSoc: Int = -1
     }
 
     /// 当前车的原车参数备份。
@@ -83,8 +85,14 @@ struct ContentView: View {
                             LabeledContent("仪表配置 0x92", value: "0x\(String(format: "%02X", r.disConfigRaw))")
                             LabeledContent("计量模块电压", value: gaugeVoltage > 0 ? "\(gaugeVoltage) V" : "无法识别")
                             LabeledContent("Profile", value: "0x\(String(format: "%02X", r.profile))")
+                            LabeledContent("仪表电量 0xB5（准）", value: r.disSoc >= 0 ? "\(r.disSoc)%" : "未读到")
                             LabeledContent("Profile 容量档", value: BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(r.profile)))
-                            LabeledContent("SOC", value: "\(r.soc)%")
+                            LabeledContent("BFG 计量 SOC", value: "\(r.soc)%")
+                            if r.disSoc >= 0, r.disSoc != r.soc {
+                                Text("仪表电量 \(r.disSoc)% 与 BFG 计量 SOC \(r.soc)% 不一致。仪表以 0xB5 为准，计量板独立计算。")
+                                    .font(.footnote)
+                                    .foregroundColor(.orange)
+                            }
                             // 0x1C 是**剩余容量**，不是满容量。用它和 SOC 可以反推实际满容量。
                             LabeledContent("剩余容量 0x1C", value: "\(r.capacity) mAh（\(BfgProfileCatalog.capacityText(r.capacity))）")
                             if let full = inferredFullCapacity(soc: r.soc, remaining: r.capacity) {
@@ -213,7 +221,7 @@ struct ContentView: View {
             let r = try await c.restore(from: b)
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
                              disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
-                             diagnostics: r.diagnostics)
+                             diagnostics: r.diagnostics, disSoc: r.disSoc)
             status = "已恢复原车参数"
             logger.action("恢复完成：Profile=0x\(String(r.profile, radix: 16)) DIS=0x\(String(r.disConfigRaw, radix: 16))")
         } catch {
@@ -536,7 +544,7 @@ struct ContentView: View {
             let r = try await c.execute(operation: .readOnly, deviceKey: sn)
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
                              disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
-                             diagnostics: r.diagnostics)
+                             diagnostics: r.diagnostics, disSoc: r.disSoc)
             status = "读取完成"
             logger.action("读取完成：SOC=\(r.soc)% 容量=\(r.capacity)mAh 电压=\(r.nominalVoltage)V")
 
@@ -628,7 +636,8 @@ struct ContentView: View {
             result = Readout(profile: after, soc: out.soc, capacity: out.capacity,
                              voltage: BfgProfileCatalog.nominalVoltage(after),
                              disConfigRaw: out.disConfigRaw,
-                             disVoltage: DisVoltageConfig.nominalVoltage(out.disConfigRaw))
+                             disVoltage: DisVoltageConfig.nominalVoltage(out.disConfigRaw),
+                             disSoc: out.disSoc)
             if out.verified {
                 status = "校正完成，核验通过"
                 logger.action("校正成功：计量模块现为 \(BfgProfileCatalog.nominalVoltage(after))V / \(BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(after)))")
@@ -702,7 +711,8 @@ struct ContentView: View {
             result = Readout(profile: r.afterProfile >= 0 ? r.afterProfile : r.profile,
                              soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
                              disConfigRaw: r.disConfigRaw,
-                             disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw))
+                             disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
+                             disSoc: r.disSoc)
             if r.verified {
                 status = "写入完成，核验通过"
                 logger.action("写入完成，回读核验通过（\(r.verifyReads) 次读取），实际 Profile=0x\(String(r.afterProfile, radix: 16))")
