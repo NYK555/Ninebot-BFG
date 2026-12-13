@@ -303,6 +303,12 @@ public final class BFGClient {
             diag.log("原车参数不完整，未保存备份：\(snapshot.notRestorableReason ?? "未知原因")")
         }
 
+        // Profile 与 DIS 的电压档位不一致时给出提示（这是车端真实状态，不自动修正）
+        if snapshot.profileVoltage > 0, snapshot.disVoltage > 0,
+           snapshot.profileVoltage != snapshot.disVoltage {
+            diag.log("注意：计量模块 Profile 为 \(snapshot.profileVoltage)V，仪表配置为 \(snapshot.disVoltage)V，两处电压档不一致")
+        }
+
         // 写入前强制要求有可恢复的备份：没有备份就不允许写。
         //
         // 两种来源：
