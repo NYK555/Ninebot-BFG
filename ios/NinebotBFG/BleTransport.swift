@@ -77,6 +77,50 @@ public final class BleTransport: NSObject, BFGTransport {
         central = CBCentralManager(delegate: self, queue: .main)
     }
 
+    /// 当前连接上是否已有可用会话（配对成功或恢复会话后为 true）。
+    ///
+    /// 车端一旦完成 SET_PWD / AUTH，同一条连接上就进入加密会话状态；
+    /// 此时再发 PRE_COMM 会被忽略或直接断连。所以读取前必须先看这个标志，
+    /// 有会话就直接发读命令，没有才握手。
+    public var isConnected: Bool {
+        guard let p = peripheral else { return false }
+        return p.state == .connected && tx != nil && notifyReady
+    }
+
+    /// 当前连接上是否已有可用的加密会话。
+    public var hasActiveSession: Bool { isConnected && sessionReady }
+
+    /// 重新连接已断开的设备（保留 peripheral 引用，不依赖扫描缓存）。
+    public func reconnect() async throws {
+        guard let p = peripheral else {
+            throw BFGError.invalidFrame("没有可重连的设备，请重新扫描")
+        }
+        tx = nil
+        rx = nil
+        notifyReady = false
+        sessionReady = false
+        pendingContinuation = nil
+        pendingBuffer = []
+
+        if p.state != .connected {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                connectedContinuation = cont
+                central.connect(p, options: nil)
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard let self = self else { return }
+                    if let c = self.connectedContinuation {
+                        self.connectedContinuation = nil
+                        c.resume(throwing: BFGError.invalidFrame("重连超时"))
+                    }
+                }
+            }
+        }
+        try await discoverServices()
+        try await waitNotifyReady()
+        log("重连完成，GATT 就绪")
+    }
+
     private func log(_ s: String) {
         onLog?(s)
     }
@@ -481,6 +525,11 @@ extension BleTransport: CBCentralManagerDelegate {
 
     public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         log("BLE 已断开 \(error?.localizedDescription ?? "")")
+        // 断连后会话失效，必须清掉，否则下次读取会误以为还有会话而不重新握手
+        sessionReady = false
+        notifyReady = false
+        tx = nil
+        rx = nil
         if let c = pendingContinuation {
             pendingContinuation = nil
             c.resume(throwing: BFGError.invalidFrame("车辆断开连接"))
