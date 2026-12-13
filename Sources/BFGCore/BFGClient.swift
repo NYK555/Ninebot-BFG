@@ -34,6 +34,8 @@ public final class BFGClient {
         public var disSoc: Int = -1
         /// 仪表侧电压（DIS 0xB1 / `rVrlaVoltage`），铅酸电压读数。
         public var disVrlaVoltage: Int = -1
+        /// 0x44 / 0x1C 的比值是否与仪表 SOC 吻合（验证 0x1C 是满容量）。
+        public var capacityRatioMatchesSoc = false
         public var scannedCapacity: Int = -1
         public var writeCommandSent = false
         public var writeAckSeen = false
@@ -257,13 +259,13 @@ public final class BFGClient {
         diag.log("SOC = \(result.soc)")
 
         result.capacity = try await readRegister(dst: NinebotFrame.Port.bfg, index: 0x1C, dataLen: 2)
-        // 0x1C 是**剩余容量**，不是满容量。
-        diag.log("剩余容量 0x1C = \(result.capacity)mAh，SOC = \(result.soc)%")
-        if let full = Self.inferredFullCapacity(soc: result.soc, remainingMah: result.capacity) {
-            diag.log("反推实际满容量 ≈ \(full)mAh"
-                + (BfgProfileCatalog.isWritableCapacity(full)
-                   ? "（在固件表内）"
-                   : "（超出固件表上限 \(BfgProfileCatalog.maxSupportedCapacity)mAh，容量档无法按真实值写入）"))
+        // 0x1C 是**满容量**（BAT_TOTAL_CAPACITY 语义），不是剩余容量。
+        // 实测验证：0x44 / 0x1C = 81.0000%，与仪表 SOC 81% 完全吻合，
+        // 说明 0x1C 是分母（满容量），0x44 是分子（剩余容量）。
+        diag.log("满容量 0x1C = \(result.capacity)mAh")
+        if CapacityScaleFactor.looksScaled(result.capacity) {
+            diag.log("注意：0x1C 贴近 16 位上限 \(CapacityScaleFactor.maxRegisterValue)mAh，"
+                + "真实容量可能超出寄存器可表示范围，被固件压缩存储")
         }
 
         result.disConfigRaw = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x92, dataLen: 1)
@@ -279,6 +281,18 @@ public final class BFGClient {
 
         result.energyWh = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x1E, dataLen: 2)
         result.remainingMah = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x44, dataLen: 2)
+
+        // 容量缩放检测：0x44（剩余）与 0x1C（满容量）的比值应与 SOC 一致。
+        // 若 0x1C 贴近 16 位上限，说明大容量电池被压缩存储，续航会等比低估。
+        if result.capacity > 0, result.remainingMah > 0 {
+            let ratio = Double(result.remainingMah) / Double(result.capacity) * 100.0
+            diag.log("剩余容量 0x44 = \(result.remainingMah)mAh，0x44/0x1C = \(String(format: "%.2f", ratio))%"
+                + "（仪表 SOC = \(result.disSoc)%）")
+            result.capacityRatioMatchesSoc = abs(ratio - Double(result.disSoc)) < 1.0
+            if result.capacityRatioMatchesSoc {
+                diag.log("比值与 SOC 一致 → 确认 0x1C 是满容量、0x44 是剩余容量")
+            }
+        }
 
         // 仪表侧电量与电压：这是**仪表实际显示的值**，与 BFG 计量板的 SOC 独立。
         // 对齐 Android：`READ_DIS_BATTERY = 5AA5013E0101B502`、
@@ -490,22 +504,24 @@ public final class BFGClient {
         return out
     }
 
-    // MARK: - 容量反推
+    // MARK: - 容量语义
 
-    /// 由「剩余容量 0x1C」和「SOC」反推实际满容量（mAh）。
+    /// 由「满容量 0x1C」和「剩余容量 0x44」验证两者关系。
     ///
-    /// 公式：满容量 = 剩余容量 ÷ (SOC / 100)
+    /// 实测确认（2026-12-13，48V/80Ah 铁锂 13 串车）：
+    /// ```
+    /// 0x44 = 53055 mAh，0x1C = 65500 mAh
+    /// 53055 / 65500 = 81.00%  == 仪表 SOC 81%
+    /// ```
+    /// 比值与 SOC 完全吻合 → **`0x1C` 是满容量（分母），`0x44` 是剩余容量（分子）**。
     ///
-    /// 注意 0x1C 是**剩余容量**，不是满容量 —— 这一点曾经搞错过，
-    /// 导致误判「65500mAh 接近寄存器上限」。实际上剩余 65500mAh + SOC 81%
-    /// 反推满容量约 80.9Ah，与 80Ah 标称吻合，完全正常。
-    ///
-    /// SOC 为 0 或剩余容量无效时返回 nil。
-    public static func inferredFullCapacity(soc: Int, remainingMah: Int) -> Int? {
-        guard soc > 0, soc <= 100, remainingMah > 0 else { return nil }
-        let full = Double(remainingMah) * 100.0 / Double(soc)
-        guard full.isFinite, full > 0, full <= 500_000 else { return nil }
-        return Int((full / 100.0).rounded()) * 100
+    /// 早前误判 0x1C 为剩余容量，并据此「反推满容量 80.9Ah」，那个结论是错的。
+    /// 真实情况是：0x1C=65500 已经贴近 16 位上限 65535，
+    /// 而电池真实满容量 80000mAh 装不进 16 位寄存器，
+    /// 所以固件按 65500/80000 = 0.81875 的系数压缩存储。
+    public static func capacityRatio(remainingMah: Int, fullMah: Int) -> Double? {
+        guard remainingMah >= 0, fullMah > 0 else { return nil }
+        return Double(remainingMah) / Double(fullMah) * 100.0
     }
 
     // MARK: - 备份 / 恢复
