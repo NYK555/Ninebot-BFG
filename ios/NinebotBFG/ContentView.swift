@@ -40,6 +40,10 @@ struct ContentView: View {
         var diagnostics: [String: Int] = [:]
         /// 仪表电量百分比（DIS 0xB5），仪表实际显示的值
         var disSoc: Int = -1
+        /// 剩余容量（DIS 0x44）
+        var remainingMah: Int = -1
+        /// 0x44/0x1C 是否与 SOC 吻合（验证 0x1C 是满容量）
+        var capacityRatioMatchesSoc = false
     }
 
     /// 当前车的原车参数备份。
@@ -88,15 +92,18 @@ struct ContentView: View {
                             LabeledContent("仪表电量 0xB5（准）", value: r.disSoc >= 0 ? "\(r.disSoc)%" : "未读到")
                             LabeledContent("Profile 容量档", value: BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(r.profile)))
                             LabeledContent("BFG 计量 SOC", value: "\(r.soc)%")
+                            if r.capacity > 0 {
+                                LabeledContent("满容量 0x1C", value: "\(r.capacity) mAh（\(BfgProfileCatalog.capacityText(r.capacity))）")
+                            }
                             if r.disSoc >= 0, r.disSoc != r.soc {
                                 Text("仪表电量 \(r.disSoc)% 与 BFG 计量 SOC \(r.soc)% 不一致。仪表以 0xB5 为准，计量板独立计算。")
                                     .font(.footnote)
                                     .foregroundColor(.orange)
                             }
-                            // 0x1C 是**剩余容量**，不是满容量。用它和 SOC 可以反推实际满容量。
-                            LabeledContent("剩余容量 0x1C", value: "\(r.capacity) mAh（\(BfgProfileCatalog.capacityText(r.capacity))）")
-                            if let full = inferredFullCapacity(soc: r.soc, remaining: r.capacity) {
-                                LabeledContent("反推实际满容量", value: "约 \(BfgProfileCatalog.capacityText(full))")
+                            // 0x1C 是**满容量**（BAT_TOTAL_CAPACITY 语义），不是剩余容量。
+                            // 实测：0x44/0x1C = 81.00%，与仪表 SOC 81% 完全吻合 → 0x1C 是分母。
+                            if r.capacityRatioMatchesSoc {
+                                LabeledContent("0x44/0x1C", value: String(format: "%.2f%%（与 SOC 一致）", Double(r.remainingMah) / Double(r.capacity) * 100))
                             }
 
                             if meterVoltage > 0, gaugeVoltage > 0, meterVoltage != gaugeVoltage {
@@ -112,13 +119,18 @@ struct ContentView: View {
                                 }
                             }
 
-                            // 实际容量超出固件表时，说清楚「只能改电压，不能改容量」。
-                            if let full = inferredFullCapacity(soc: r.soc, remaining: r.capacity),
-                               !BfgProfileCatalog.isWritableCapacity(full) {
-                                Text("反推的实际满容量约 \(BfgProfileCatalog.capacityText(full))，超出固件 Profile 表（最大 \(BfgProfileCatalog.capacityText(BfgProfileCatalog.maxSupportedCapacity))）。"
-                                    + "容量档无法按真实容量写入，建议只校正电压、不动容量。")
-                                    .font(.footnote)
-                                    .foregroundColor(.secondary)
+                            // 容量缩放说明：0x1C 贴近 16 位上限时，真实容量被压缩存储，
+                            // 仪表用压缩值算续航会等比低估。这是协议硬限制，不是配置错误。
+                            if r.capacity > 0, CapacityScaleFactor.looksScaled(r.capacity) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("满容量 0x1C 已贴近 16 位上限 \(CapacityScaleFactor.maxRegisterValue)mAh。"
+                                        + "若电池真实容量超过 65.5Ah，固件会压缩存储，仪表续航将等比偏低。")
+                                        .font(.footnote)
+                                        .foregroundColor(.orange)
+                                    Text("这属于协议表示范围限制，无法通过写 Profile 容量档修正 —— 容量档最大仅 \(BfgProfileCatalog.capacityText(BfgProfileCatalog.maxSupportedCapacity))，反而会离真实容量更远。")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                }
                             }
 
                             if !r.diagnostics.isEmpty {
@@ -126,13 +138,7 @@ struct ContentView: View {
                                     if let wide = r.diagnostics["DIS:0x92x2"] {
                                         LabeledContent("0x92 双字节", value: String(format: "0x%04X", wide))
                                     }
-                                    if let v = r.diagnostics["DIS:0xB1"] {
-                                        LabeledContent("0xB1", value: "\(v)（≈\(String(format: "%.1f", Double(v) / 10.0))V）")
-                                    }
-                                    if let s = r.diagnostics["DIS:0xB5"] {
-                                        LabeledContent("0xB5 仪表 SOC", value: "\(s)%")
-                                    }
-                                    Text("这些寄存器仅用于核实仪表是否用 2 字节存配置，不参与任何写入判断。")
+                                    Text("这些寄存器仅用于核实仪表配置位宽，不参与任何写入判断。")
                                         .font(.footnote)
                                         .foregroundColor(.secondary)
                                 }
@@ -221,7 +227,9 @@ struct ContentView: View {
             let r = try await c.restore(from: b)
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
                              disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
-                             diagnostics: r.diagnostics, disSoc: r.disSoc)
+                             diagnostics: r.diagnostics, disSoc: r.disSoc,
+                             remainingMah: r.remainingMah,
+                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc)
             status = "已恢复原车参数"
             logger.action("恢复完成：Profile=0x\(String(r.profile, radix: 16)) DIS=0x\(String(r.disConfigRaw, radix: 16))")
         } catch {
@@ -544,7 +552,9 @@ struct ContentView: View {
             let r = try await c.execute(operation: .readOnly, deviceKey: sn)
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
                              disConfigRaw: r.disConfigRaw, disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
-                             diagnostics: r.diagnostics, disSoc: r.disSoc)
+                             diagnostics: r.diagnostics, disSoc: r.disSoc,
+                             remainingMah: r.remainingMah,
+                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc)
             status = "读取完成"
             logger.action("读取完成：SOC=\(r.soc)% 容量=\(r.capacity)mAh 电压=\(r.nominalVoltage)V")
 
@@ -578,12 +588,14 @@ struct ContentView: View {
             }
             logger.info("当前车辆：仪表=\(authoritative)V，计量 Profile=0x\(String(format: "%02X", r.profile))"
                 + "（\(gaugeV)V / 档位\(BfgProfileCatalog.capacityText(configured))），"
-                + "剩余容量 0x1C=\(r.capacity)mAh（\(BfgProfileCatalog.capacityText(r.capacity))），SOC=\(r.soc)%")
-            if let full = inferredFullCapacity(soc: r.soc, remaining: r.capacity) {
-                logger.info("反推实际满容量约 \(BfgProfileCatalog.capacityText(full))"
-                    + (BfgProfileCatalog.isWritableCapacity(full)
-                       ? "（在固件表内，可写入）"
-                       : "（超出固件表上限 \(BfgProfileCatalog.capacityText(BfgProfileCatalog.maxSupportedCapacity))，容量档不可按真实值写入）"))
+                + "满容量 0x1C=\(r.capacity)mAh（\(BfgProfileCatalog.capacityText(r.capacity))），"
+                + "剩余 0x44=\(r.remainingMah)mAh，SOC=\(r.soc)%")
+            if r.capacityRatioMatchesSoc {
+                logger.info("0x44/0x1C = \(String(format: "%.2f", Double(r.remainingMah) / Double(r.capacity) * 100))%，与 SOC 一致 → 确认 0x1C 是满容量")
+            }
+            if r.capacity > 0, CapacityScaleFactor.looksScaled(r.capacity) {
+                logger.error("满容量 0x1C=\(r.capacity)mAh 贴近 16 位上限 \(CapacityScaleFactor.maxRegisterValue)mAh。"
+                    + "若真实容量超过 65.5Ah，固件会压缩存储，仪表续航等比偏低（属协议表示范围限制，无法靠写容量档修正）。")
             }
         } catch {
             status = "读取失败"
@@ -637,7 +649,9 @@ struct ContentView: View {
                              voltage: BfgProfileCatalog.nominalVoltage(after),
                              disConfigRaw: out.disConfigRaw,
                              disVoltage: DisVoltageConfig.nominalVoltage(out.disConfigRaw),
-                             disSoc: out.disSoc)
+                             disSoc: out.disSoc,
+                             remainingMah: out.remainingMah,
+                             capacityRatioMatchesSoc: out.capacityRatioMatchesSoc)
             if out.verified {
                 status = "校正完成，核验通过"
                 logger.action("校正成功：计量模块现为 \(BfgProfileCatalog.nominalVoltage(after))V / \(BfgProfileCatalog.capacityText(BfgProfileCatalog.expectedCore(after)))")
@@ -650,22 +664,6 @@ struct ContentView: View {
             status = "校正失败"
             logger.error("校正失败：\(error)")
         }
-    }
-
-    /// 由「剩余容量 0x1C」和「SOC」反推实际满容量（mAh）。
-    ///
-    /// 公式：满容量 = 剩余容量 ÷ (SOC / 100)
-    ///
-    /// 注意 0x1C 是**剩余容量**，不是满容量 —— 这一点曾经搞错过。
-    /// 例：剩余 65500mAh、SOC 81% → 满容量约 80864mAh ≈ 80.9Ah，与 80Ah 标称吻合。
-    ///
-    /// SOC 为 0 或剩余容量无效时返回 nil（无法反推）。
-    private func inferredFullCapacity(soc: Int, remaining: Int) -> Int? {
-        guard soc > 0, soc <= 100, remaining > 0 else { return nil }
-        let full = Double(remaining) * 100.0 / Double(soc)
-        guard full.isFinite, full > 0, full <= 500_000 else { return nil }
-        // 按 100mAh 取整，避免显示 80864 这种过精确的数字
-        return Int((full / 100.0).rounded()) * 100
     }
 
     /// 当前选择的 profile 字节（不在表里则抛错）。
@@ -712,7 +710,9 @@ struct ContentView: View {
                              soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage,
                              disConfigRaw: r.disConfigRaw,
                              disVoltage: DisVoltageConfig.nominalVoltage(r.disConfigRaw),
-                             disSoc: r.disSoc)
+                             disSoc: r.disSoc,
+                             remainingMah: r.remainingMah,
+                             capacityRatioMatchesSoc: r.capacityRatioMatchesSoc)
             if r.verified {
                 status = "写入完成，核验通过"
                 logger.action("写入完成，回读核验通过（\(r.verifyReads) 次读取），实际 Profile=0x\(String(r.afterProfile, radix: 16))")
