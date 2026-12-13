@@ -85,7 +85,17 @@ public enum BfgProfileCatalog {
 
     /// 固件表支持的最大容量（mAh）。
     ///
-    /// 这是**Profile 配置表的硬上限**：Profile 的容量只占高 4 位，共 16 档，表里最大 55 Ah。
+    /// 这是 **Profile 配置表的硬上限**：Profile 的容量只占高 4 位，共 16 档，表里最大 55 Ah。
+    ///
+    /// 交叉验证（三个独立实现用同一张 16 档表，最大值都是 55Ah）：
+    /// - Android 原版 `deepplayer/BFGCalibration` 的 `BfgProfileCatalog.java`
+    /// - 网页版 `xiaoxun007/ninebotcal` 的 `CAP_TABLE`
+    /// - 本项目
+    ///
+    /// 官方 BLE 协议文档里确实存在「设计容量」寄存器（BMS `0x18 BAT_CAPACITY`，
+    /// 单位 mAh，U16），但权限标记为 **R（只读）**，且位于 BMS 板（0x05/0x06/0x07），
+    /// 不是 BFG 计量板的 Profile。所以大容量无法通过 Profile 写入。
+    ///
     /// 注意：容量寄存器 0x1C 是**剩余容量**（不是满容量），16 位可表示到 65535mAh，
     /// 那是电池的实时读数，不是可写的配置档。
     public static var maxSupportedCapacity: Int {
