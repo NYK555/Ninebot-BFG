@@ -20,6 +20,8 @@ public final class BFGVehicleSimulator {
     /// 车端已保存的 32 字节 BLE 密码（配对成功后写入）。
     public var storedPassword32: [UInt8] = [UInt8](repeating: 0, count: 32)
     public var hasStoredPassword = false
+    /// SET_PWD 已收到、正在等用户按键确认。
+    private var pairingConfirmPending = false
 
     // MARK: - 车辆寄存器
     public var profile: UInt8
@@ -106,11 +108,19 @@ public final class BFGVehicleSimulator {
     private func handleSetPwd(_ plain: [UInt8]) throws -> [UInt8] {
         guard plain.count >= 39 else { throw BFGError.invalidFrame("SET_PWD 帧过短") }
         let pwd32 = Array(plain[7..<39])
-        // 车端保存新密码；用 authParam 派生会话
         storedPassword32 = pwd32
         hasStoredPassword = true
         try enc.establishSession(password16: Array(pwd32.prefix(16)), authParam16: authParam16)
         log.append("车辆：SET_PWD 已接受，会话已建立")
+
+        // 对齐真实车端：第一次推送 status=0（等你按键），按键后才推 status=1。
+        if !pairingConfirmPending {
+            pairingConfirmPending = true
+            log.append("车辆：请在车辆上按键确认")
+            return [0x5A, 0xA5, 0x01, NinebotFrame.Port.bleBoard, NinebotFrame.Port.phone, NinebotFrame.Cmd.setPwd, 0x00]
+        }
+        pairingConfirmPending = false
+        log.append("车辆：按键确认完成")
         return [0x5A, 0xA5, 0x01, NinebotFrame.Port.bleBoard, NinebotFrame.Port.phone, NinebotFrame.Cmd.setPwd, 0x01]
     }
 
