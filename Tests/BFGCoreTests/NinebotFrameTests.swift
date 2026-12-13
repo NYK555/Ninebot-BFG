@@ -63,15 +63,16 @@ final class NinebotFrameTests: XCTestCase {
     }
 
     func testIsReadAckFrom() {
-        // 读回执：5A A5 LEN src dst 04 index dataLen data...
-        let ack = Hex.decode("5AA50410043E04001C02293A")  // src=BFG(0x10), index=0x1C, len=2, value=0x293A=10554
+        // 读回执：5A A5 LEN src dst 04 index data...（数据从 index 之后开始，无 dataLen 字节）
+        // src=BFG(0x10), dst=phone(0x3E), index=0x1C, 数据小端 0x293A
+        let ack = Hex.decode("5AA503103E041C3A29")
         XCTAssertTrue(NinebotFrame.isReadAckFrom(ack, src: NinebotFrame.Port.bfg, index: 0x1C, dataLen: 2))
         XCTAssertFalse(NinebotFrame.isReadAckFrom(ack, src: NinebotFrame.Port.bfg, index: 0x00, dataLen: 2))
     }
 
     func testReadAckPayload() {
-        let ack = Hex.decode("5AA50410043E04001C02293A")
-        XCTAssertEqual(NinebotFrame.readAckPayload(ack), 0x293A)  // 10554
+        let ack = Hex.decode("5AA503103E041C3A29")
+        XCTAssertEqual(NinebotFrame.readAckPayload(ack), 0x293A)  // 小端：0x3A | 0x29<<8
     }
 
     func testGATTUuids() {
