@@ -1,18 +1,22 @@
 import XCTest
 @testable import BFGCore
 
-/// 容量语义与 16 位压缩检测测试。
+/// 容量语义与电压基准失配测试。
 ///
-/// **实测数据（2026-12-13，48V / 80Ah / 磷酸铁锂 13 串）**
+/// **实测数据（2026-12-13，48V 档 / 13 串磷酸铁锂 80Ah）**
 ///
 /// | 来源 | 满容量 | 剩余容量 | SOC |
 /// |---|---|---|---|
-/// | 电池 BMS App | 80000 mAh | 64800 mAh | 81% |
+/// | 电池 BMS App（真实） | 80000 mAh | 64800 mAh | 81% |
 /// | BFG 0x1C / DIS 0x44 | 65500 mAh | 53055 mAh | 81% |
+/// | DIS 0xB1（参考电压） | — | — | 5081 → 50.81V |
 ///
-/// 结论：`0x1C` 是**满容量**，`0x44` 是**剩余容量**。
-/// 80Ah 装不进 16 位寄存器（上限 65535），固件按 0.81875 压缩存储，
-/// 导致仪表续航等比低估（87km vs 应有 106km）。
+/// **结论：不是 16 位溢出，是电压基准失配。**
+/// ```
+/// 65500 × 50.81V = 3328.1 Wh
+/// 80000 × 41.60V = 3328.0 Wh   ← 相差 0.0017%，能量守恒
+/// ```
+/// 而 `65500 × 50.81 / 80000 = 41.60V = 13 × 3.2V`（13 串铁锂标称）。
 final class CapacityInferenceTests: XCTestCase {
 
     // MARK: - 0x1C 是满容量
@@ -29,63 +33,92 @@ final class CapacityInferenceTests: XCTestCase {
         XCTAssertNil(BFGClient.capacityRatio(remainingMah: -1, fullMah: 65500))
     }
 
-    // MARK: - 16 位压缩检测
+    // MARK: - 参考电压换算
 
-    /// 65500 贴近 65535 上限 → 判定为疑似压缩。
-    func testLooksScaledNearLimit() {
-        XCTAssertTrue(CapacityScaleFactor.looksScaled(65500))
-        XCTAssertTrue(CapacityScaleFactor.looksScaled(65535))
-        // 正常小容量不应误报
-        XCTAssertFalse(CapacityScaleFactor.looksScaled(26000))
-        XCTAssertFalse(CapacityScaleFactor.looksScaled(55000))
-        XCTAssertFalse(CapacityScaleFactor.looksScaled(0))
-        XCTAssertFalse(CapacityScaleFactor.looksScaled(-1))
+    /// 0xB1 = 5081 → 50.81V。
+    func testReferenceVoltageFromB1() {
+        let v = CapacityBasisMismatch.referenceVoltage(b1Raw: 5081)
+        XCTAssertNotNil(v)
+        XCTAssertEqual(v!, 50.81, accuracy: 0.001)
+        XCTAssertNil(CapacityBasisMismatch.referenceVoltage(b1Raw: 0))
     }
 
-    /// 80Ah 超出 16 位可表示范围。
-    func test80AhExceedsRegister() {
-        XCTAssertGreaterThan(80000, CapacityScaleFactor.maxRegisterValue)
-        XCTAssertEqual(CapacityScaleFactor.maxRegisterValue, 65535)
+    // MARK: - 能量守恒（核心证据）
+
+    /// 实车能量守恒：65500 × 50.81 ≈ 80000 × 41.60。
+    func testEnergyConservation() throws {
+        let ref = try XCTUnwrap(CapacityBasisMismatch.referenceVoltage(b1Raw: 5081))
+        let vReal = try XCTUnwrap(CapacityBasisMismatch.inferRealNominalVoltage(
+            registerFull: 65500, referenceVoltage: ref, realCapacity: 80000))
+
+        XCTAssertEqual(vReal, 41.60, accuracy: 0.01, "应反推出 13 串铁锂标称 41.6V")
+
+        let eStored = 65500.0 * ref
+        let eReal = 80000.0 * vReal
+        XCTAssertEqual(eStored, eReal, accuracy: 1.0, "两侧能量必须相等")
+        XCTAssertLessThan(abs(eStored - eReal) / eStored, 0.001, "误差应 < 0.1%")
     }
 
-    // MARK: - 压缩系数
+    /// 反推电压能识别出 13 串磷酸铁锂。
+    func testInferPackHint() {
+        let hint = CapacityBasisMismatch.batteryPackHint(nominalVoltage: 41.6)
+        XCTAssertNotNil(hint)
+        XCTAssertTrue(hint!.contains("13 串磷酸铁锂"), "实际: \(hint!)")
+    }
 
-    /// 实车系数 65500/80000 = 0.81875，同时吻合满容量与剩余容量两条线。
-    func testRealVehicleScaleFactor() throws {
-        let k = try XCTUnwrap(CapacityScaleFactor.scaleFactor(registerFull: 65500, realFull: 80000))
+    // MARK: - 偏差百分比
+
+    /// 显示偏低 18.125%。
+    func testDeviationPercent() throws {
+        let dev = try XCTUnwrap(CapacityBasisMismatch.deviationPercent(registerFull: 65500, realCapacity: 80000))
+        XCTAssertEqual(dev, -18.125, accuracy: 0.01)
+
+        let k = try XCTUnwrap(CapacityBasisMismatch.basisRatio(registerFull: 65500, realCapacity: 80000))
         XCTAssertEqual(k, 0.81875, accuracy: 0.00001)
-
-        // 用同一系数还原剩余容量，应得到 64800（电池 App 读数）
-        let restored = try XCTUnwrap(CapacityScaleFactor.restore(registerValue: 53055, scaleFactor: k))
-        XCTAssertEqual(restored, 64800, accuracy: 1, "53055 / 0.81875 = 64800")
     }
 
-    /// 续航低估比例 = 1 - 系数。
-    func testRangeUnderestimate() throws {
-        let k = try XCTUnwrap(CapacityScaleFactor.scaleFactor(registerFull: 65500, realFull: 80000))
-        let pct = try XCTUnwrap(CapacityScaleFactor.rangeUnderestimatePercent(scaleFactor: k))
-        XCTAssertEqual(pct, 18.125, accuracy: 0.01, "续航低估 18.125%")
+    // MARK: - 解释文本
 
-        // 实测 87km / 应有 106km ≈ 0.8185 ≈ 系数
-        XCTAssertEqual(87.0 / 106.3, k, accuracy: 0.002)
+    /// 有参考电压时，解释里必须点名「电压体系失配」，不能说「溢出」。
+    func testExplanationNamesVoltageMismatch() throws {
+        let why = try XCTUnwrap(CapacityBasisMismatch.explanation(
+            registerFull: 65500, realCapacity: 80000, referenceVoltage: 50.81))
+        XCTAssertTrue(why.contains("电压体系失配"), "实际: \(why)")
+        XCTAssertTrue(why.contains("41.6"), "应给出推算电压，实际: \(why)")
+        XCTAssertTrue(why.contains("13 串磷酸铁锂"), "应识别电池体系，实际: \(why)")
+        XCTAssertFalse(why.contains("溢出") && !why.contains("不是寄存器溢出"), "不应误导为溢出: \(why)")
     }
 
-    /// 未超限时不给出解释（避免误报）。
-    func testNoExplanationForNormalCapacity() {
-        XCTAssertNil(CapacityScaleFactor.explanation(registerFull: 26000, realFull: 26000))
-        XCTAssertNil(CapacityScaleFactor.explanation(registerFull: 55000, realFull: 55000))
+    /// 容量相同不报警。
+    func testNoExplanationForEqualCapacity() {
+        XCTAssertNil(CapacityBasisMismatch.explanation(
+            registerFull: 26000, realCapacity: 26000, referenceVoltage: 50.0))
+        XCTAssertNil(CapacityBasisMismatch.explanation(
+            registerFull: 55000, realCapacity: 55000, referenceVoltage: 50.0))
     }
 
-    /// 超限时给出可读解释。
-    func testExplanationForScaledCapacity() {
-        let why = CapacityScaleFactor.explanation(registerFull: 65500, realFull: 80000)
-        XCTAssertNotNil(why)
-        XCTAssertTrue(why!.contains("0.8188") || why!.contains("0.8187"))
+    /// 差异不到 1% 时不报警。
+    func testNoExplanationForTinyDeviation() {
+        XCTAssertNil(CapacityBasisMismatch.explanation(
+            registerFull: 79500, realCapacity: 80000, referenceVoltage: 41.6))
     }
 
-    /// 系数无效时不还原。
-    func testRestoreRejectsBadFactor() {
-        XCTAssertNil(CapacityScaleFactor.restore(registerValue: 53055, scaleFactor: 0))
-        XCTAssertNil(CapacityScaleFactor.restore(registerValue: 53055, scaleFactor: 1.5))
+    /// 没有参考电压时也能给出基本解释（不推测体系）。
+    func testExplanationWithoutReferenceVoltage() throws {
+        let why = try XCTUnwrap(CapacityBasisMismatch.explanation(
+            registerFull: 65500, realCapacity: 80000, referenceVoltage: nil))
+        XCTAssertTrue(why.contains("18.1"))
+        XCTAssertFalse(why.contains("电压体系失配"))
+    }
+
+    // MARK: - 辅助信号
+
+    /// 贴近上限只是辅助信号，不能当成「一定是溢出」。
+    func testNearLimitIsOnlyAHint() {
+        XCTAssertTrue(CapacityBasisMismatch.looksNearLimit(65500))
+        XCTAssertTrue(CapacityBasisMismatch.looksNearLimit(65535))
+        XCTAssertFalse(CapacityBasisMismatch.looksNearLimit(26000))
+        XCTAssertFalse(CapacityBasisMismatch.looksNearLimit(0))
+        XCTAssertEqual(CapacityBasisMismatch.maxRegisterValue, 65535)
     }
 }
