@@ -140,11 +140,17 @@ struct ContentView: View {
                                             .frame(width: 110)
                                         Text("mAh").font(.footnote)
                                     }
-                                    if let why = r.evaluateCapacityBasis(realCapacity: realCapacityMahInput) {
+                                    if let why = CapacityBasisMismatch.explanation(
+                                        registerFull: r.capacity,
+                                        realCapacity: realCapacityMahInput,
+                                        referenceVoltage: r.referenceVoltage) {
                                         Text(why)
                                             .font(.footnote)
                                             .foregroundColor(.orange)
-                                        if let v = r.inferNominalVoltage(realCapacity: realCapacityMahInput) {
+                                        if let v = CapacityBasisMismatch.inferRealNominalVoltage(
+                                            registerFull: r.capacity,
+                                            referenceVoltage: r.referenceVoltage,
+                                            realCapacity: realCapacityMahInput) {
                                             Text("反推电池标称电压 \(String(format: "%.2f", v))V"
                                                 + (CapacityBasisMismatch.batteryPackHint(nominalVoltage: v).map { "（\($0)）" } ?? "")
                                                 + "。计量模块按 \(String(format: "%.2f", r.referenceVoltage))V 折算，属于电压体系失配。")
