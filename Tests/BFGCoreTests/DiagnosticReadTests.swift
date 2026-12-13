@@ -85,6 +85,7 @@ final class DiagnosticReadTests: XCTestCase {
         sim.disRemainingMah = 53055
         sim.soc = 81
         sim.disSoc = 81
+        sim.disBatteryVoltage = 5081   // 50.81V，实车 DIS 0xB1 读数
         sim.profile = 0x51
         sim.disConfigRaw = 0x33
         let client = makeClient(simulator: sim)
@@ -94,6 +95,16 @@ final class DiagnosticReadTests: XCTestCase {
         XCTAssertEqual(r.capacity, 65500)
         XCTAssertEqual(r.remainingMah, 53055)
         XCTAssertTrue(r.capacityRatioMatchesSoc, "53055/65500 = 81%，与 SOC 一致")
-        XCTAssertTrue(CapacityScaleFactor.looksScaled(r.capacity), "65500 贴近 16 位上限，应判定为疑似压缩")
+        XCTAssertEqual(r.referenceVoltage, 50.81, accuracy: 0.001)
+        // 能量守恒：65500 × 50.81 = 3328.1Wh
+        XCTAssertEqual(r.energyWhStored ?? 0, 3328, accuracy: 1)
+
+        // 用真实 80Ah 判定：应识别为电压基准失配，而不是溢出
+        let why = try XCTUnwrap(r.evaluateCapacityBasis(realCapacity: 80000))
+        XCTAssertTrue(why.contains("电压体系失配"), "实际: \(why)")
+        let vReal = try XCTUnwrap(r.inferNominalVoltage(realCapacity: 80000))
+        XCTAssertEqual(vReal, 41.60, accuracy: 0.01, "13 串铁锂标称 41.6V")
+        let dev = try XCTUnwrap(r.capacityDeviationPercent(realCapacity: 80000))
+        XCTAssertEqual(dev, -18.125, accuracy: 0.01)
     }
 }
