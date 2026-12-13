@@ -53,6 +53,36 @@ public enum BfgProfileCatalog {
         return set.sorted()
     }
 
+    /// 在给定电压下，返回 (容量 mAh, profile 字节) 的完整列表，升序。
+    ///
+    /// 同一容量在同一电压下可能对应多个 index（例如 18Ah 在 0x2 和 0xF 都有），
+    /// 这里取**最小的 index**，保持与「用户看到哪个就用哪个」的直觉一致。
+    public static func profileChoices(forVoltage voltage: Int) -> [(capacity: Int, profile: Int)] {
+        let code = voltageCode(voltage)
+        guard code >= 0 else { return [] }
+        var byCapacity: [Int: Int] = [:]
+        for index in 0..<coreByIndex.count {
+            let profile = (index << 4) | code
+            let core = expectedCore(profile)
+            guard core > 0 else { continue }
+            if let existing = byCapacity[core] {
+                if profile < existing { byCapacity[core] = profile }
+            } else {
+                byCapacity[core] = profile
+            }
+        }
+        return byCapacity
+            .map { (capacity: $0.key, profile: $0.value) }
+            .sorted { $0.capacity < $1.capacity }
+    }
+
+    /// 容量显示文本（mAh → Ah，去掉多余的 .0）。
+    public static func capacityText(_ capacityMah: Int) -> String {
+        let ah = Double(capacityMah) / 1000.0
+        if ah == ah.rounded() { return "\(Int(ah)) Ah" }
+        return String(format: "%.1f Ah", ah)
+    }
+
     /// 在给定电压下，按目标容量（mAh）反查容量 index。找不到返回 -1。
     public static func index(forCapacity capacityMah: Int, voltage: Int) -> Int {
         let code = voltageCode(voltage)
