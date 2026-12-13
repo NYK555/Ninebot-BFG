@@ -37,6 +37,11 @@ struct ContentView: View {
         var voltage: Int
     }
 
+    /// 当前车的原车参数备份。
+    @State private var backup: VehicleBackup?
+    @State private var showRestoreConfirm = false
+    @State private var backupStore = BackupStore()
+
     /// 当前电压下可选的容量（mAh，来自 profile 表）。
     private var capacityOptions: [Double] {
         BfgProfileCatalog.capacities(forVoltage: selectedVoltage).map { Double($0) / 1000.0 }
@@ -75,6 +80,8 @@ struct ContentView: View {
                         }
                     }
 
+                    backupSection
+
                     writeSection
 
                     Section("状态") {
@@ -94,6 +101,65 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showFullLog) { fullLogSheet }
             .sheet(isPresented: $showDevicePicker) { devicePickerSheet }
+        }
+    }
+
+    /// 原车参数备份区：读取成功后自动保存，可一键写回。
+    private var backupSection: some View {
+        Section("原车参数备份") {
+            if let b = backup {
+                LabeledContent("备份时间", value: backupTimeText(b.savedAt))
+                LabeledContent("Profile", value: "0x\(String(format: "%02X", b.profile))")
+                LabeledContent("电压", value: "\(b.profileVoltage) V")
+                LabeledContent("容量", value: "\(b.profileCapacity) mAh")
+                LabeledContent("仪表配置", value: "0x\(String(format: "%02X", b.disConfigRaw))")
+
+                Button(role: .destructive, action: { Task { await restore() } }) {
+                    Text("恢复原车参数")
+                }
+                .disabled(busy || sn.isEmpty || !b.isRestorable)
+
+                if let why = b.notRestorableReason {
+                    Text(why)
+                        .font(.footnote)
+                        .foregroundColor(.orange)
+                }
+            } else {
+                Text("读取成功后会自动保存原车参数，写入前必须已有备份。")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private func backupTimeText(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f.string(from: date)
+    }
+
+    /// 用备份把车写回原值。
+    private func restore() async {
+        guard let b = backup, let c = client else { return }
+        let ok = await confirmDialog(
+            title: "恢复原车参数",
+            message: "将把车辆写回：\nProfile 0x\(String(format: "%02X", b.profile))（\(b.profileVoltage)V / \(b.profileCapacity)mAh）\n仪表配置 0x\(String(format: "%02X", b.disConfigRaw))\n\n仅在写入后参数异常时使用。确认恢复？")
+        guard ok else { return }
+
+        busy = true
+        status = "恢复中…"
+        logger.action("开始恢复原车参数")
+        defer { busy = false }
+
+        do {
+            try await ensureSession(c)
+            let r = try await c.restore(from: b)
+            result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
+            status = "已恢复原车参数"
+            logger.action("恢复完成：Profile=0x\(String(r.profile, radix: 16)) DIS=0x\(String(r.disConfigRaw, radix: 16))")
+        } catch {
+            status = "恢复失败"
+            logger.error("恢复失败：\(error)")
         }
     }
 
@@ -287,7 +353,7 @@ struct ContentView: View {
     }
 
     private func makeClient(transport: BFGTransport) -> BFGClient {
-        BFGClient(transport: transport, credentials: KeychainCredentialStore(), diag: diag)
+        BFGClient(transport: transport, credentials: KeychainCredentialStore(), diag: diag, backups: backupStore)
     }
 
     /// 第一步：扫描附近 BLE 设备（只收 14 位 SN 的车），弹出列表供用户手动选择目标车。
@@ -354,6 +420,11 @@ struct ContentView: View {
                 status = "已配对"
                 logger.action("配对成功，SN=\(paired)")
             }
+            // 载入这台车之前保存的备份（跨启动有效）
+            backup = c.loadBackup(serial: sn)
+            if let b = backup {
+                logger.info("已载入历史备份：\(b.summary)")
+            }
         } catch {
             connectedTransport = nil
             status = "连接失败"
@@ -400,6 +471,14 @@ struct ContentView: View {
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
             status = "读取完成"
             logger.action("读取完成：SOC=\(r.soc)% 容量=\(r.capacity)mAh 电压=\(r.nominalVoltage)V")
+
+            // 刷新备份显示（execute 内部已自动保存写前快照）
+            backup = c.loadBackup(serial: sn)
+            if let b = backup {
+                logger.action("原车参数已备份：\(b.summary)")
+            } else {
+                logger.error("原车参数不完整，未能保存备份（写入将被拒绝）")
+            }
 
             // 用读到的电压/容量回填写入选择，减少手动输入出错
             if r.nominalVoltage > 0 {
@@ -477,6 +556,9 @@ struct ContentView: View {
             if r.verified {
                 status = "写入完成，核验通过"
                 logger.action("写入完成，回读核验通过（\(r.verifyReads) 次读取），实际 Profile=0x\(String(r.afterProfile, radix: 16))")
+                if let b = backup {
+                    logger.info("如需回退，可点「恢复原车参数」写回 \(b.summary)")
+                }
             } else {
                 status = "写入未核验通过"
                 logger.error("写入后核验未通过")
