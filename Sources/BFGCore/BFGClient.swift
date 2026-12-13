@@ -233,17 +233,17 @@ public final class BFGClient {
         result.capacity = try await readRegister(dst: NinebotFrame.Port.bfg, index: 0x1C, dataLen: 2)
         diag.log("容量 0x1C = \(result.capacity)")
 
-        result.disConfigRaw = try await readRegister(dst: NinebotFrame.Port.dashboard, index: 0x92, dataLen: 1)
-        result.nominalVoltage = DisVoltageConfig.nominalVoltage(result.disConfigRaw)
+        result.disConfigRaw = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x92, dataLen: 1)
+        result.nominalVoltage = result.disConfigRaw > 0 ? DisVoltageConfig.nominalVoltage(result.disConfigRaw) : -1
         diag.log("DIS 0x92 = 0x\(String(result.disConfigRaw, radix: 16))，电压 = \(result.nominalVoltage)")
 
-        result.dashboardVersion = try await readRegister(dst: NinebotFrame.Port.dashboard, index: 0x1A, dataLen: 2)
-        result.meterVersion = try await readRegister(dst: NinebotFrame.Port.dashboard, index: 0x3D, dataLen: 2)
-        result.centreVersion = try await readRegister(dst: NinebotFrame.Port.centre, index: 0x02, dataLen: 2)
+        result.dashboardVersion = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x1A, dataLen: 2)
+        result.meterVersion = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x3D, dataLen: 2)
+        result.centreVersion = try await readRegisterOrNil(dst: NinebotFrame.Port.centre, index: 0x02, dataLen: 2)
         diag.log("版本：仪表=0x\(String(result.dashboardVersion, radix:16)) 计量=0x\(String(result.meterVersion, radix:16)) 中控=0x\(String(result.centreVersion, radix:16))")
 
-        result.energyWh = try await readRegister(dst: NinebotFrame.Port.dashboard, index: 0x1E, dataLen: 2)
-        result.remainingMah = try await readRegister(dst: NinebotFrame.Port.dashboard, index: 0x44, dataLen: 2)
+        result.energyWh = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x1E, dataLen: 2)
+        result.remainingMah = try await readRegisterOrNil(dst: NinebotFrame.Port.dashboard, index: 0x44, dataLen: 2)
 
         // 常规容量不合理时做兼容性扫描
         if CapacityCompatibilityResolver.isPlausible(result.capacity) {
@@ -359,15 +359,45 @@ public final class BFGClient {
         }
     }
 
+    /// 读一个非关键寄存器：失败时记 -1 并继续，不中断整个读取流程。
+    ///
+    /// 车型不同，仪表/中控不一定都挂在这些地址上；读不到不应导致「读取失败」。
+    private func readRegisterOrNil(dst: UInt8, index: UInt8, dataLen: Int) async throws -> Int {
+        do {
+            return try await readRegister(dst: dst, index: index, dataLen: dataLen)
+        } catch {
+            diag.log("读 0x\(String(index, radix: 16))（模块 0x\(String(dst, radix: 16))）失败，跳过：\(error)")
+            return -1
+        }
+    }
+
+    /// 读一个寄存器。
+    ///
+    /// 对齐 Android：车端可能先推送无关帧（旧回执、其他模块的主动上报），
+    /// 遇到不匹配的帧要**忽略并继续等**，而不是直接失败。
+    /// 只有整体超时才算无回复。
     private func readRegister(dst: UInt8, index: UInt8, dataLen: Int) async throws -> Int {
         let plain = NinebotFrame.readRequest(src: NinebotFrame.Port.phone, dst: dst, index: index, dataLen: dataLen)
-        guard let reply = try await transport.sendSession(plain) else {
-            throw BFGError.invalidFrame("读 0x\(String(index, radix: 16)) 无回复")
+        let deadline = Date().addingTimeInterval(6)
+        var attempt = 0
+
+        while Date() < deadline {
+            let remaining = max(0.5, deadline.timeIntervalSinceNow)
+            let reply = try await transport.sendSession(plain, timeoutSeconds: remaining)
+            attempt += 1
+
+            guard let reply = reply else {
+                // 超时：再试一次（车端偶尔漏回一帧）
+                if attempt < 2 { continue }
+                throw BFGError.invalidFrame("读 0x\(String(index, radix: 16)) 无回复（已尝试 \(attempt) 次）")
+            }
+            guard NinebotFrame.isReadAckFrom(reply, src: dst, index: index, dataLen: dataLen) else {
+                diag.log("读 0x\(String(index, radix: 16)) 收到不匹配的帧，忽略继续等：\(NinebotFrame.hex(reply))")
+                continue
+            }
+            return NinebotFrame.readAckPayload(reply) ?? -1
         }
-        guard NinebotFrame.isReadAckFrom(reply, src: dst, index: index, dataLen: dataLen) else {
-            throw BFGError.invalidFrame("读 0x\(String(index, radix: 16)) 回执格式不符")
-        }
-        return NinebotFrame.readAckPayload(reply) ?? -1
+        throw BFGError.invalidFrame("读 0x\(String(index, radix: 16)) 超时")
     }
 
     private func writeRegister(dst: UInt8, index: UInt8, value: UInt8) async throws {
