@@ -1,57 +1,91 @@
 import XCTest
 @testable import BFGCore
 
-/// 容量语义与反推测试。
+/// 容量语义与 16 位压缩检测测试。
 ///
-/// 关键前提：寄存器 0x1C 是**剩余容量**，不是满容量。
-/// 这个前提曾经搞错，导致误判「65500mAh 接近 16 位上限、疑似截断」。
-/// 实际用剩余容量 + SOC 反推，满容量约 80.9Ah，与 80Ah 标称电池完全吻合。
+/// **实测数据（2026-12-13，48V / 80Ah / 磷酸铁锂 13 串）**
+///
+/// | 来源 | 满容量 | 剩余容量 | SOC |
+/// |---|---|---|---|
+/// | 电池 BMS App | 80000 mAh | 64800 mAh | 81% |
+/// | BFG 0x1C / DIS 0x44 | 65500 mAh | 53055 mAh | 81% |
+///
+/// 结论：`0x1C` 是**满容量**，`0x44` 是**剩余容量**。
+/// 80Ah 装不进 16 位寄存器（上限 65535），固件按 0.81875 压缩存储，
+/// 导致仪表续航等比低估（87km vs 应有 106km）。
 final class CapacityInferenceTests: XCTestCase {
 
-    /// 实车数据：剩余 65500mAh、SOC 81% → 满容量约 80.9Ah。
-    func testRealVehicleInfers80Ah() {
-        let full = BFGClient.inferredFullCapacity(soc: 81, remainingMah: 65500)
-        XCTAssertNotNil(full)
-        // 65500 / 0.81 = 80864 → 按 100mAh 取整 = 80900
-        XCTAssertEqual(full, 80900)
-        let ah = Double(full!) / 1000.0
-        XCTAssertEqual(ah, 80.9, accuracy: 0.5, "应接近 80Ah 标称容量")
+    // MARK: - 0x1C 是满容量
+
+    /// 实车比值：53055 / 65500 = 81.00%，与仪表 SOC 81% 完全吻合。
+    func testCapacityRatioMatchesSoc() {
+        let ratio = BFGClient.capacityRatio(remainingMah: 53055, fullMah: 65500)
+        XCTAssertNotNil(ratio)
+        XCTAssertEqual(ratio!, 81.0, accuracy: 0.01, "0x44/0x1C 必须等于 SOC")
     }
 
-    /// 反推出的容量确实超出固件表，所以容量档不能按真实值写入。
-    func testInferred80AhIsNotWritable() {
-        let full = BFGClient.inferredFullCapacity(soc: 81, remainingMah: 65500)!
-        XCTAssertFalse(BfgProfileCatalog.isWritableCapacity(full))
-        XCTAssertGreaterThan(full, BfgProfileCatalog.maxSupportedCapacity)
+    func testCapacityRatioRejectsInvalidInput() {
+        XCTAssertNil(BFGClient.capacityRatio(remainingMah: 53055, fullMah: 0))
+        XCTAssertNil(BFGClient.capacityRatio(remainingMah: -1, fullMah: 65500))
     }
 
-    /// SOC=100 时剩余容量就等于满容量。
-    func testFullSocRemainingEqualsFull() {
-        XCTAssertEqual(BFGClient.inferredFullCapacity(soc: 100, remainingMah: 26000), 26000)
+    // MARK: - 16 位压缩检测
+
+    /// 65500 贴近 65535 上限 → 判定为疑似压缩。
+    func testLooksScaledNearLimit() {
+        XCTAssertTrue(CapacityScaleFactor.looksScaled(65500))
+        XCTAssertTrue(CapacityScaleFactor.looksScaled(65535))
+        // 正常小容量不应误报
+        XCTAssertFalse(CapacityScaleFactor.looksScaled(26000))
+        XCTAssertFalse(CapacityScaleFactor.looksScaled(55000))
+        XCTAssertFalse(CapacityScaleFactor.looksScaled(0))
+        XCTAssertFalse(CapacityScaleFactor.looksScaled(-1))
     }
 
-    /// SOC 为 0 无法反推（除零）。
-    func testZeroSocReturnsNil() {
-        XCTAssertNil(BFGClient.inferredFullCapacity(soc: 0, remainingMah: 65500))
+    /// 80Ah 超出 16 位可表示范围。
+    func test80AhExceedsRegister() {
+        XCTAssertGreaterThan(80000, CapacityScaleFactor.maxRegisterValue)
+        XCTAssertEqual(CapacityScaleFactor.maxRegisterValue, 65535)
     }
 
-    /// 剩余容量无效时无法反推。
-    func testInvalidRemainingReturnsNil() {
-        XCTAssertNil(BFGClient.inferredFullCapacity(soc: 81, remainingMah: 0))
-        XCTAssertNil(BFGClient.inferredFullCapacity(soc: 81, remainingMah: -1))
+    // MARK: - 压缩系数
+
+    /// 实车系数 65500/80000 = 0.81875，同时吻合满容量与剩余容量两条线。
+    func testRealVehicleScaleFactor() throws {
+        let k = try XCTUnwrap(CapacityScaleFactor.scaleFactor(registerFull: 65500, realFull: 80000))
+        XCTAssertEqual(k, 0.81875, accuracy: 0.00001)
+
+        // 用同一系数还原剩余容量，应得到 64800（电池 App 读数）
+        let restored = try XCTUnwrap(CapacityScaleFactor.restore(registerValue: 53055, scaleFactor: k))
+        XCTAssertEqual(restored, 64800, accuracy: 1, "53055 / 0.81875 = 64800")
     }
 
-    /// 常见容量组合都能反推回原值（自洽性）。
-    func testRoundTripForCommonCapacities() {
-        for full in [10500, 20000, 26000, 36000, 55000] {
-            for soc in [25, 50, 81, 100] {
-                let remaining = Int(Double(full) * Double(soc) / 100.0)
-                let inferred = BFGClient.inferredFullCapacity(soc: soc, remainingMah: remaining)
-                XCTAssertNotNil(inferred)
-                // 允许 100mAh 取整误差
-                XCTAssertEqual(Double(inferred!), Double(full), accuracy: 200,
-                               "\(full)mAh @ \(soc)% 反推不一致")
-            }
-        }
+    /// 续航低估比例 = 1 - 系数。
+    func testRangeUnderestimate() throws {
+        let k = try XCTUnwrap(CapacityScaleFactor.scaleFactor(registerFull: 65500, realFull: 80000))
+        let pct = try XCTUnwrap(CapacityScaleFactor.rangeUnderestimatePercent(scaleFactor: k))
+        XCTAssertEqual(pct, 18.125, accuracy: 0.01, "续航低估 18.125%")
+
+        // 实测 87km / 应有 106km ≈ 0.8185 ≈ 系数
+        XCTAssertEqual(87.0 / 106.3, k, accuracy: 0.002)
+    }
+
+    /// 未超限时不给出解释（避免误报）。
+    func testNoExplanationForNormalCapacity() {
+        XCTAssertNil(CapacityScaleFactor.explanation(registerFull: 26000, realFull: 26000))
+        XCTAssertNil(CapacityScaleFactor.explanation(registerFull: 55000, realFull: 55000))
+    }
+
+    /// 超限时给出可读解释。
+    func testExplanationForScaledCapacity() {
+        let why = CapacityScaleFactor.explanation(registerFull: 65500, realFull: 80000)
+        XCTAssertNotNil(why)
+        XCTAssertTrue(why!.contains("0.8188") || why!.contains("0.8187"))
+    }
+
+    /// 系数无效时不还原。
+    func testRestoreRejectsBadFactor() {
+        XCTAssertNil(CapacityScaleFactor.restore(registerValue: 53055, scaleFactor: 0))
+        XCTAssertNil(CapacityScaleFactor.restore(registerValue: 53055, scaleFactor: 1.5))
     }
 }
