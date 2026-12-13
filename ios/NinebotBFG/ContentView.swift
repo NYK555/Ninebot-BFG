@@ -25,6 +25,8 @@ struct ContentView: View {
     @State private var deviceList: [DiscoveredDevice] = []
     @State private var showDevicePicker = false
     @State private var pendingTransport: BleTransport?
+    /// 当前已连接的传输层（配对/恢复会话后复用，避免重复握手）
+    @State private var connectedTransport: BleTransport?
     /// 车原始蓝牙名（密钥由它派生，必须与配对时完全一致）
     @State private var deviceRawName = ""
 
@@ -333,6 +335,7 @@ struct ContentView: View {
         do {
             let rawName = try await transport.connectToDevice(id: device.id)
             deviceRawName = rawName
+            connectedTransport = transport
             logger.info("已连接，蓝牙名 = \(rawName)")
             let c = makeClient(transport: transport)
 
@@ -352,9 +355,34 @@ struct ContentView: View {
                 logger.action("配对成功，SN=\(paired)")
             }
         } catch {
+            connectedTransport = nil
             status = "连接失败"
             logger.error("连接失败：\(error)")
         }
+    }
+
+    /// 确保拿到一个可用会话。
+    ///
+    /// 关键：配对/恢复成功后车端已进入加密会话，**同一条连接上不能再发 PRE_COMM**
+    /// （车端会忽略或直接断连）。只有连接断了才重新握手。
+    private func ensureSession(_ c: BFGClient) async throws {
+        if let t = connectedTransport, t.hasActiveSession {
+            logger.info("复用当前连接上的加密会话，无需重新握手")
+            return
+        }
+        // 连接已断：先重连再握手，否则 PRE_COMM 必然超时
+        if let t = connectedTransport, !t.isConnected {
+            logger.action("连接已断开，尝试重新连接…")
+            do {
+                try await t.reconnect()
+                logger.action("重连成功，重新建立会话")
+            } catch {
+                logger.error("重连失败：\(error)")
+                throw error
+            }
+        }
+        logger.action("会话不可用，重新建立（PRE_COMM + AUTH）")
+        try await c.resumeSession(deviceKey: sn, deviceName: deviceRawName)
     }
 
     private func read() async {
@@ -367,7 +395,7 @@ struct ContentView: View {
             guard let c = client else {
                 throw BFGError.sessionNotEstablished
             }
-            try await c.resumeSession(deviceKey: sn, deviceName: deviceRawName)
+            try await ensureSession(c)
             let r = try await c.execute(operation: .readOnly, deviceKey: sn)
             result = Readout(profile: r.profile, soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
             status = "读取完成"
@@ -442,7 +470,7 @@ struct ContentView: View {
             guard let c = client else {
                 throw BFGError.sessionNotEstablished
             }
-            try await c.resumeSession(deviceKey: sn, deviceName: deviceRawName)
+            try await ensureSession(c)
             let r = try await c.execute(operation: .writeProfile(UInt8(profile)), deviceKey: sn)
             result = Readout(profile: r.afterProfile >= 0 ? r.afterProfile : r.profile,
                              soc: r.soc, capacity: r.capacity, voltage: r.nominalVoltage)
