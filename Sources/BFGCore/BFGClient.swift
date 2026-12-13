@@ -150,12 +150,14 @@ public final class BFGClient {
 
     /// 用已保存的密钥恢复会话（跳过配对，免按键重连）。
     ///
-    /// 关键：authParam 必须来自车端 PRE_COMM 应答，不能用密码派生。
-    public func resumeSession(deviceKey sn: String) async throws {
+    /// 关键 1：`deviceName` 必须是车**原始蓝牙名**（密钥由它派生），不是 SN。
+    ///         例如广播名「九号电动 4LDAG2629J0590」就整个传进来。
+    /// 关键 2：authParam 必须来自车端 PRE_COMM 应答，不能用密码派生。
+    public func resumeSession(deviceKey sn: String, deviceName: String) async throws {
         guard let pwd = credentials.load(deviceKey: sn), pwd.count == 32 else {
             throw BFGError.sessionNotEstablished
         }
-        transport.configure(deviceName: sn)
+        transport.configure(deviceName: deviceName)
 
         // 取车端 authParam
         guard let preCommPlain = try await transport.sendPreComm(NinebotFrame.preComm) else {
