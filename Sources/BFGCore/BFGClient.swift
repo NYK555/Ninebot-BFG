@@ -147,7 +147,6 @@ public final class BFGClient {
         let serial = Array(plain[23..<37])
         return (authParam, serial)
     }
-    }
 
     /// 用已保存的密钥恢复会话（跳过配对，免按键重连）。
     ///
