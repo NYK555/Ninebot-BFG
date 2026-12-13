@@ -85,9 +85,9 @@ public enum BfgProfileCatalog {
 
     /// 固件表支持的最大容量（mAh）。
     ///
-    /// 这是**协议硬上限**：Profile 的容量只占高 4 位，共 16 档，表里最大 55 Ah。
-    /// 容量寄存器 0x1C 虽是 16 位（上限 65535 = 65.5 Ah），但那是电池上报的实测值，
-    /// 不是可写的配置档。所以 80/88/100/120/150/175 Ah 无法通过 Profile 写入。
+    /// 这是**Profile 配置表的硬上限**：Profile 的容量只占高 4 位，共 16 档，表里最大 55 Ah。
+    /// 注意：容量寄存器 0x1C 是**剩余容量**（不是满容量），16 位可表示到 65535mAh，
+    /// 那是电池的实时读数，不是可写的配置档。
     public static var maxSupportedCapacity: Int {
         coreByIndex.max() ?? -1
     }
