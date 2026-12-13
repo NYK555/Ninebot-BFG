@@ -65,4 +65,35 @@ final class DiagnosticReadTests: XCTestCase {
         XCTAssertTrue(r.verified)
         XCTAssertEqual(sim.profile, 0x22)
     }
+
+    /// 模拟器默认值自洽：0x44/0x1C 应等于 SOC。
+    func testSimulatorCapacityIsSelfConsistent() async throws {
+        let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
+        let client = makeClient(simulator: sim)
+        _ = try await client.pair(deviceName: sim.name)
+
+        let r = try await client.execute(operation: .readOnly, deviceKey: "NB1234567890AB")
+        XCTAssertTrue(r.capacityRatioMatchesSoc,
+                      "0x44=\(r.remainingMah) / 0x1C=\(r.capacity) 应等于 SOC=\(r.soc)")
+    }
+
+    /// 复现实车场景：80Ah 被压缩成 65500 存储。
+    func testScaledCapacityIsDetected() async throws {
+        let sim = BFGVehicleSimulator(name: "NB1234567890AB", serial: "NB1234567890AB")
+        // 复现实车读数：满容量压缩为 65500，剩余 53055，SOC 81%
+        sim.capacity = 65500
+        sim.disRemainingMah = 53055
+        sim.soc = 81
+        sim.disSoc = 81
+        sim.profile = 0x51
+        sim.disConfigRaw = 0x33
+        let client = makeClient(simulator: sim)
+        _ = try await client.pair(deviceName: sim.name)
+
+        let r = try await client.execute(operation: .readOnly, deviceKey: "NB1234567890AB")
+        XCTAssertEqual(r.capacity, 65500)
+        XCTAssertEqual(r.remainingMah, 53055)
+        XCTAssertTrue(r.capacityRatioMatchesSoc, "53055/65500 = 81%，与 SOC 一致")
+        XCTAssertTrue(CapacityScaleFactor.looksScaled(r.capacity), "65500 贴近 16 位上限，应判定为疑似压缩")
+    }
 }
